@@ -16,7 +16,7 @@ st.set_page_config(page_title="租車排車單 & 罰單轉責系統", layout="wi
 GAS_URL = "https://script.google.com/macros/s/AKfycbyKTgLqL-0c2zaaRSGncwBzYttPWZRNCT4z-MAtHfwUXLazkUH3TqKvHtl1SzcFNaDeuw/exec"
 
 # -------------------- Google AI (Gemini) 設定 --------------------
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 def get_gemini_client():
     api_key = ""
