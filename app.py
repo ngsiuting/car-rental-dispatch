@@ -17,6 +17,7 @@ STATUS_COLORS = {
 VEHICLE_STATUS_OPTIONS = ["可排車", "長租中", "停用報廢"]
 SEAT_OPTIONS = ["九座", "七座", "五座", "其他"]
 STORE_OPTIONS = ["未指定", "左營", "高雄", "小港", "燕巢", "板橋", "台北車站", "桃園機場"]
+ROLE_OPTIONS = ["員工", "管理員"]
 
 COMPANY_MAP = {
     "未指定": "",
@@ -139,6 +140,83 @@ def post_sheet_action(payload):
         return False, f"HTTP 錯誤：{resp.status_code}"
     except Exception as e:
         return False, f"連線錯誤：{e}"
+
+# -------------------- Google Sheets：staff --------------------
+@st.cache_data(ttl=60)
+def get_staff():
+    rows = fetch_sheet_data("staff")
+    staff_list = []
+    for r in rows:
+        uname = str(r.get("username", "")).strip()
+        if not uname:
+            continue
+        staff_list.append({
+            "username": uname,
+            "password": str(r.get("password", "")).strip(),
+            "name": str(r.get("name", "")).strip() or uname,
+            "role": str(r.get("role", "員工")).strip() or "員工",
+            "store": str(r.get("store", "")).strip(),
+            "active": to_bool(r.get("active", "TRUE")),
+        })
+    return staff_list
+
+def add_staff_to_sheet(data_dict):
+    ok, msg = post_sheet_action({"action": "add", "sheet": "staff", "data": data_dict})
+    if ok:
+        get_staff.clear()
+    return ok, msg
+
+def update_staff_in_sheet(username, data_dict):
+    ok, msg = post_sheet_action({
+        "action": "update", "sheet": "staff",
+        "key_field": "username", "key_value": username, "data": data_dict,
+    })
+    if ok:
+        get_staff.clear()
+    return ok, msg
+
+def delete_staff_from_sheet(username):
+    ok, msg = post_sheet_action({
+        "action": "delete", "sheet": "staff",
+        "key_field": "username", "key_value": username,
+    })
+    if ok:
+        get_staff.clear()
+    return ok, msg
+
+# -------------------- 員工登入驗證畫面 --------------------
+if "current_user" not in st.session_state:
+    st.session_state["current_user"] = None
+
+if not st.session_state["current_user"]:
+    st.markdown("<div style='height:40px;'></div>", unsafe_allow_html=True)
+    _, login_col, _ = st.columns([1.2, 1.5, 1.2])
+    with login_col:
+        with st.container(border=True):
+            st.title("🚗 租車系統登入")
+            st.caption("請輸入員工帳號與密碼以進入系統")
+            with st.form("login_form"):
+                in_user = st.text_input("帳號 (username)")
+                in_pwd = st.text_input("密碼 (password)", type="password")
+                login_btn = st.form_submit_button("🔐 登入系統", use_container_width=True, type="primary")
+                if login_btn:
+                    staff_list = get_staff()
+                    matched = next(
+                        (s for s in staff_list if s["username"] == in_user.strip() and s["password"] == in_pwd.strip()),
+                        None,
+                    )
+                    if not matched:
+                        st.error("帳號或密碼錯誤，請重新輸入！")
+                    elif not matched["active"]:
+                        st.error("此帳號已停用，請聯繫管理員！")
+                    else:
+                        st.session_state["current_user"] = matched
+                        st.rerun()
+    st.stop()
+
+current_user = st.session_state["current_user"]
+is_admin = current_user["role"] == "管理員"
+staff_name = current_user["name"]
 
 # -------------------- Google Sheets：vehicles --------------------
 @st.cache_data(ttl=30)
@@ -344,7 +422,7 @@ def generate_booking_id():
 @st.dialog("➕ 新增訂單 / 預約")
 def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, default_start_date):
     if not active_vehicles:
-        st.warning("目前沒有「可排車」的車輛，請先到「🚘 車輛管理」分頁新增車輛！")
+        st.warning("目前沒有「可排車」的車輛，請先聯繫管理員新增車輛！")
         return
 
     st.markdown("##### 1. 車輛與預約明細")
@@ -460,7 +538,7 @@ def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, defaul
             else:
                 st.error(msg)
 
-# -------------------- 彈出視窗：新增車輛 --------------------
+# -------------------- 彈出視窗：新增車輛（僅管理員） --------------------
 @st.dialog("🚘 新增車輛至 Google 試算表")
 def open_add_vehicle_dialog():
     with st.form("add_vehicle_form", clear_on_submit=True):
@@ -558,6 +636,37 @@ def open_add_customer_dialog():
             else:
                 st.error(msg)
 
+# -------------------- 彈出視窗：新增員工（僅管理員） --------------------
+@st.dialog("🔐 新增員工帳號")
+def open_add_staff_dialog():
+    with st.form("add_staff_form", clear_on_submit=True):
+        s_user = st.text_input("登入帳號 * (username)")
+        s_pwd = st.text_input("登入密碼 * (password)")
+        s_name = st.text_input("員工姓名 *")
+        c1, c2 = st.columns(2)
+        with c1:
+            s_role = st.selectbox("權限角色", ROLE_OPTIONS)
+        with c2:
+            s_store = st.selectbox("所屬據點", STORE_OPTIONS)
+        s_active = st.checkbox("啟用帳號", value=True)
+        if st.form_submit_button("💾 新增員工帳號", use_container_width=True, type="primary"):
+            if not s_user.strip() or not s_pwd.strip() or not s_name.strip():
+                st.error("帳號、密碼、姓名皆為必填！")
+            else:
+                ok, msg = add_staff_to_sheet({
+                    "username": s_user.strip(),
+                    "password": s_pwd.strip(),
+                    "name": s_name.strip(),
+                    "role": s_role,
+                    "store": "" if s_store == "未指定" else s_store,
+                    "active": "TRUE" if s_active else "FALSE",
+                })
+                if ok:
+                    st.success(f"已新增員工 {s_name}！")
+                    st.rerun()
+                else:
+                    st.error(msg)
+
 # -------------------- 唯讀顯示單台車輛訊息 --------------------
 def render_vehicle_readonly(v):
     company_display = f"{v['company']}（{v['tax_id']}）" if v["company"] else (v["tax_id"] or "-")
@@ -580,7 +689,7 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# -------------------- 完整訂單編輯 / 領車 / 還車元件（連動里程） --------------------
+# -------------------- 完整訂單編輯 / 領車 / 還車元件 --------------------
 def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_prefix="edit"):
     bid = b["booking_id"]
     plate_options = [v["plate"] for v in active_vehicles]
@@ -591,7 +700,6 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
     e_dt_obj = parse_dt_safe(b["end_datetime"]) or datetime.now()
 
     with st.container(border=True):
-        # 區塊 1：車輛/產品明細
         st.markdown("#### 🚗 車輛 / 產品明細")
         v1, v2, v3 = st.columns([1.2, 1.8, 1])
         with v1:
@@ -601,7 +709,6 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
         with v3:
             e_maint = st.checkbox("維修單（紅色）", value=(b["status"] == "維修中"), key=f"{key_prefix}_mt_{bid}")
 
-        # 取得目前選定車輛的最新里程數（用來自動帶入領車里程預設值）
         current_vehicle = next((v for v in active_vehicles if v["plate"] == e_plate), None)
         current_vehicle_mil = current_vehicle["mileage"] if current_vehicle else ""
         default_pk_mil = b["pickup_mileage"] if b["pickup_mileage"] else current_vehicle_mil
@@ -618,7 +725,6 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
 
         st.divider()
 
-        # 區塊 2：租賃資訊（領車 / 還車）
         st.markdown("#### 📋 租賃資訊（勾選「已領」變綠色出租中；勾選「已還」變灰色已還車）")
         r_left, r_right = st.columns(2)
         with r_left:
@@ -634,7 +740,7 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             )
             pk_st_idx = STORE_OPTIONS.index(b["pickup_store"]) if b["pickup_store"] in STORE_OPTIONS else 0
             e_pk_store = st.selectbox("借出店", STORE_OPTIONS, index=pk_st_idx, key=f"{key_prefix}_pkst_{bid}")
-            e_pk_staff = st.text_input("交車人", value=b["pickup_staff"], key=f"{key_prefix}_pksf_{bid}")
+            e_pk_staff = st.text_input("交車人", value=b["pickup_staff"] or staff_name, key=f"{key_prefix}_pksf_{bid}")
 
         with r_right:
             st.markdown("**還車資訊**")
@@ -649,11 +755,10 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             )
             rt_st_idx = STORE_OPTIONS.index(b["return_store"]) if b["return_store"] in STORE_OPTIONS else 0
             e_rt_store = st.selectbox("還車店", STORE_OPTIONS, index=rt_st_idx, key=f"{key_prefix}_rtst_{bid}")
-            e_rt_staff = st.text_input("點交人", value=b["return_staff"], key=f"{key_prefix}_rtsf_{bid}")
+            e_rt_staff = st.text_input("點交人", value=b["return_staff"] or staff_name, key=f"{key_prefix}_rtsf_{bid}")
 
         st.divider()
 
-        # 區塊 3：租用人資訊 + 過去租用紀錄
         st.markdown("#### 👤 租用人資訊與過去租用紀錄")
         u_left, u_right = st.columns([1.2, 1.3])
         with u_left:
@@ -715,7 +820,6 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
 
         st.divider()
 
-        # 區塊 4：金額與還車費用
         st.markdown("#### 💰 金額與還車費用")
         m_left, m_right = st.columns(2)
         with m_left:
@@ -739,11 +843,15 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
         new_status = compute_booking_status(e_picked, e_ret, e_maint)
         st.caption(f"儲存後此筆訂單狀態將顯示為：**{new_status}**")
 
-        btn1, btn2 = st.columns(2)
-        with btn1:
+        del_clicked = False
+        if is_admin:
+            btn1, btn2 = st.columns(2)
+            with btn1:
+                save_clicked = st.button("💾 儲存更新至 Google 試算表", use_container_width=True, type="primary", key=f"{key_prefix}_save_{bid}")
+            with btn2:
+                del_clicked = st.button("🗑️ 刪除此筆訂單", use_container_width=True, key=f"{key_prefix}_del_{bid}")
+        else:
             save_clicked = st.button("💾 儲存更新至 Google 試算表", use_container_width=True, type="primary", key=f"{key_prefix}_save_{bid}")
-        with btn2:
-            del_clicked = st.button("🗑️ 刪除此筆訂單", use_container_width=True, key=f"{key_prefix}_del_{bid}")
 
         if save_clicked:
             s_str = f"{e_sd.isoformat()} {e_st.strftime('%H:%M')}"
@@ -792,7 +900,6 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
                 ok, msg = update_booking_in_sheet(bid, updated_b)
                 if ok:
                     msg_extra = ""
-                    # 若已還車且有填寫還車公里數，自動比對並同步更新車輛最新里程
                     if e_ret and e_rt_mil.strip():
                         new_mil = to_float(e_rt_mil)
                         target_v = next((v for v in active_vehicles if v["plate"] == e_plate), None)
@@ -806,7 +913,7 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
                     st.rerun()
                 else:
                     st.error(msg)
-        if del_clicked:
+        if del_clicked and is_admin:
             ok, msg = delete_booking_from_sheet(bid)
             if ok:
                 if "booking_id" in st.query_params:
@@ -816,7 +923,7 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             else:
                 st.error(msg)
 
-# -------------------- 單筆車輛編輯 / 刪除元件 --------------------
+# -------------------- 單筆車輛編輯 / 刪除元件（僅管理員） --------------------
 def render_vehicle_editor(v, key_prefix="vedit"):
     plate = v["plate"]
     current_company = v["company"] if v["company"] in COMPANY_NAMES else "未指定"
@@ -913,46 +1020,59 @@ def render_customer_editor(c, key_prefix="cedit"):
         e_email = st.text_input("e-Mail", value=c["email"], key=f"{key_prefix}_em_{id_num}")
     e_notes = st.text_area("備註", value=c["notes"], key=f"{key_prefix}_no_{id_num}")
 
-    b1, b2 = st.columns(2)
-    with b1:
-        if st.button("💾 更新客戶資料", use_container_width=True, key=f"{key_prefix}_save_{id_num}"):
-            updated_c = {
-                "id_number": id_num,
-                "name": e_name.strip(),
-                "city": "" if e_city == "未指定" else e_city,
-                "district": "" if e_dist == "未指定" else e_dist,
-                "address": e_addr.strip(),
-                "phone": protect_phone_for_sheet(e_phone),
-                "phone2": protect_phone_for_sheet(e_phone2),
-                "fax": e_fax.strip(),
-                "email": e_email.strip(),
-                "notes": e_notes.strip(),
-            }
-            ok, msg = update_customer_in_sheet(id_num, updated_c)
-            if ok:
-                st.success(f"已更新 {e_name}！")
-                st.rerun()
-            else:
-                st.error(msg)
-    with b2:
-        if st.button("🗑️ 刪除此客戶", use_container_width=True, key=f"{key_prefix}_del_{id_num}"):
-            ok, msg = delete_customer_from_sheet(id_num)
-            if ok:
-                st.success(f"已刪除 {c['name']}！")
-                st.rerun()
-            else:
-                st.error(msg)
+    del_c = False
+    if is_admin:
+        b1, b2 = st.columns(2)
+        with b1:
+            save_c = st.button("💾 更新客戶資料", use_container_width=True, key=f"{key_prefix}_save_{id_num}")
+        with b2:
+            del_c = st.button("🗑️ 刪除此客戶", use_container_width=True, key=f"{key_prefix}_del_{id_num}")
+    else:
+        save_c = st.button("💾 更新客戶資料", use_container_width=True, key=f"{key_prefix}_save_{id_num}")
 
-# -------------------- 介面標題與右側按鈕 --------------------
+    if save_c:
+        updated_c = {
+            "id_number": id_num,
+            "name": e_name.strip(),
+            "city": "" if e_city == "未指定" else e_city,
+            "district": "" if e_dist == "未指定" else e_dist,
+            "address": e_addr.strip(),
+            "phone": protect_phone_for_sheet(e_phone),
+            "phone2": protect_phone_for_sheet(e_phone2),
+            "fax": e_fax.strip(),
+            "email": e_email.strip(),
+            "notes": e_notes.strip(),
+        }
+        ok, msg = update_customer_in_sheet(id_num, updated_c)
+        if ok:
+            st.success(f"已更新 {e_name}！")
+            st.rerun()
+        else:
+            st.error(msg)
+    if del_c and is_admin:
+        ok, msg = delete_customer_from_sheet(id_num)
+        if ok:
+            st.success(f"已刪除 {c['name']}！")
+            st.rerun()
+        else:
+            st.error(msg)
+
+# -------------------- 介面標題與登出列 --------------------
 all_vehicles = get_vehicles()
 active_vehicles = [v for v in all_vehicles if v["status"] != "停用報廢"]
 all_customers = get_customers()
 bookings = get_bookings()
 today = date.today()
 
-title_col, add_btn_col = st.columns([5, 1])
+title_col, user_col, add_btn_col = st.columns([4, 1.5, 1])
 with title_col:
     st.title("🚗 租車系統 - 30天矩陣排車單")
+with user_col:
+    st.write("")
+    st.caption(f"👤 **{staff_name}**（{current_user['role']}）")
+    if st.button("登出", key="logout_btn"):
+        st.session_state["current_user"] = None
+        st.rerun()
 with add_btn_col:
     st.write("")
     st.write("")
@@ -977,8 +1097,14 @@ if add_clicked:
 
 vehicles = active_vehicles if selected_model == "全部車款" else [v for v in active_vehicles if v["model"] == selected_model]
 
-# -------------------- 分頁切換 --------------------
-tab_schedule, tab_list, tab_vehicles, tab_customers = st.tabs(["📅 30天排車單", "📋 區間訂單明細", "🚘 車輛管理", "👥 客戶管理"])
+# -------------------- 分頁切換（依權限動態顯示） --------------------
+tab_names = ["📅 30天排車單", "📋 區間訂單明細", "🚘 車輛管理", "👥 客戶管理"]
+if is_admin:
+    tab_names.append("🔐 員工管理")
+
+tabs = st.tabs(tab_names)
+tab_schedule, tab_list, tab_vehicles, tab_customers = tabs[0], tabs[1], tabs[2], tabs[3]
+tab_staff = tabs[4] if is_admin else None
 
 weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
 date_list = [start_date + timedelta(days=i) for i in range(NUM_DAYS)]
@@ -988,7 +1114,7 @@ total_window_minutes = NUM_DAYS * 24 * 60
 
 with tab_schedule:
     if not vehicles:
-        st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛，請先到「🚘 車輛管理」分頁新增。")
+        st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛。")
     else:
         st.markdown(
             """
@@ -1117,7 +1243,6 @@ with tab_schedule:
         html += "</tbody></table></div>"
         st.markdown(html, unsafe_allow_html=True)
 
-        # 點擊車號 → 顯示唯讀車輛訊息
         selected_plate = st.query_params.get("plate")
         if selected_plate:
             selected_v = next((v for v in all_vehicles if v["plate"] == selected_plate), None)
@@ -1133,7 +1258,6 @@ with tab_schedule:
                         st.rerun()
                 render_vehicle_readonly(selected_v)
 
-        # 點擊訂單長條 → 顯示完整訂單編輯（預約/領車/還車）
         selected_bid = st.query_params.get("booking_id")
         if selected_bid:
             selected_b = next((b for b in bookings if b["booking_id"] == selected_bid), None)
@@ -1165,7 +1289,7 @@ with tab_list:
     ]
 
     if not window_bookings:
-        st.info("這個 30 天區間內目前還沒有排車紀錄，請點右上角「➕ 新增排車」加入第一筆！")
+        st.info("這個 30 天區間內目前還沒有排車紀錄。")
     else:
         for b in window_bookings:
             icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else ("⚪" if b["status"] == "已還車" else "🔴"))
@@ -1174,16 +1298,25 @@ with tab_list:
                 render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="tab")
 
 with tab_vehicles:
-    vh1, vh2, vh3 = st.columns([4, 1, 1])
-    with vh1:
-        st.subheader("🚘 車輛資料庫（即時連動 Google 試算表）")
-    with vh2:
-        if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles"):
-            get_vehicles.clear()
-            st.rerun()
-    with vh3:
-        if st.button("➕ 新增車輛", use_container_width=True, type="primary"):
-            open_add_vehicle_dialog()
+    if is_admin:
+        vh1, vh2, vh3 = st.columns([4, 1, 1])
+        with vh1:
+            st.subheader("🚘 車輛資料庫（管理員可編輯）")
+        with vh2:
+            if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles"):
+                get_vehicles.clear()
+                st.rerun()
+        with vh3:
+            if st.button("➕ 新增車輛", use_container_width=True, type="primary"):
+                open_add_vehicle_dialog()
+    else:
+        vh1, vh2 = st.columns([5, 1])
+        with vh1:
+            st.subheader("🚘 車輛資料庫（一般員工僅供查看）")
+        with vh2:
+            if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles_ro"):
+                get_vehicles.clear()
+                st.rerun()
 
     if not all_vehicles:
         st.info("試算表 `vehicles` 目前還沒有任何車輛資料。")
@@ -1192,7 +1325,10 @@ with tab_vehicles:
             badge = "🟢" if v["status"] == "可排車" else ("🟡" if v["status"] == "長租中" else "⚪")
             comp = f"{v['company']}（{v['tax_id']}）" if v["company"] else "未指定公司"
             with st.expander(f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {comp} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"):
-                render_vehicle_editor(v, key_prefix="vedit")
+                if is_admin:
+                    render_vehicle_editor(v, key_prefix="vedit")
+                else:
+                    render_vehicle_readonly(v)
 
 with tab_customers:
     cu1, cu2, cu3 = st.columns([4, 1, 1])
@@ -1226,3 +1362,64 @@ with tab_customers:
             full_addr = f"{c['city']}{c['district']}{c['address']}".strip() or "未填寫地址"
             with st.expander(f"👤 {c['name']} ｜ {c['id_number']} ｜ 📞 {c['phone'] or '-'} ｜ 📍 {full_addr}"):
                 render_customer_editor(c, key_prefix="cedit")
+
+if is_admin and tab_staff is not None:
+    with tab_staff:
+        sf1, sf2, sf3 = st.columns([4, 1, 1])
+        with sf1:
+            st.subheader("🔐 員工帳號管理（僅管理員可見）")
+        with sf2:
+            if st.button("🔄 重新整理", use_container_width=True, key="refresh_staff"):
+                get_staff.clear()
+                st.rerun()
+        with sf3:
+            if st.button("➕ 新增員工", use_container_width=True, type="primary"):
+                open_add_staff_dialog()
+
+        all_staff = get_staff()
+        for s in all_staff:
+            st_badge = "🟢 啟用中" if s["active"] else "⚪ 已停用"
+            with st.expander(f"{st_badge} ｜ {s['name']}（{s['username']}）｜ {s['role']} ｜ {s['store'] or '未指定據點'}"):
+                with st.form(f"edit_staff_{s['username']}"):
+                    sc1, sc2 = st.columns(2)
+                    with sc1:
+                        st.text_input("帳號（不可修改）", value=s["username"], disabled=True, key=f"su_{s['username']}")
+                        e_spwd = st.text_input("密碼", value=s["password"], key=f"sp_{s['username']}")
+                        e_sname = st.text_input("姓名", value=s["name"], key=f"sn_{s['username']}")
+                    with sc2:
+                        r_idx = ROLE_OPTIONS.index(s["role"]) if s["role"] in ROLE_OPTIONS else 0
+                        e_srole = st.selectbox("權限角色", ROLE_OPTIONS, index=r_idx, key=f"sr_{s['username']}")
+                        st_idx = STORE_OPTIONS.index(s["store"]) if s["store"] in STORE_OPTIONS else 0
+                        e_sstore = st.selectbox("所屬據點", STORE_OPTIONS, index=st_idx, key=f"ss_{s['username']}")
+                        e_sact = st.checkbox("啟用帳號", value=s["active"], key=f"sa_{s['username']}")
+
+                    sb1, sb2 = st.columns(2)
+                    with sb1:
+                        save_s = st.form_submit_button("💾 更新員工帳號", use_container_width=True)
+                    with sb2:
+                        del_s = st.form_submit_button("🗑️ 刪除此帳號", use_container_width=True)
+
+                    if save_s:
+                        ok, msg = update_staff_in_sheet(s["username"], {
+                            "username": s["username"],
+                            "password": e_spwd.strip(),
+                            "name": e_sname.strip(),
+                            "role": e_srole,
+                            "store": "" if e_sstore == "未指定" else e_sstore,
+                            "active": "TRUE" if e_sact else "FALSE",
+                        })
+                        if ok:
+                            st.success(f"已更新 {e_sname}！")
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                    if del_s:
+                        if s["username"] == current_user["username"]:
+                            st.error("不能刪除自己目前登入中的帳號！")
+                        else:
+                            ok, msg = delete_staff_from_sheet(s["username"])
+                            if ok:
+                                st.success(f"已刪除 {s['name']}！")
+                                st.rerun()
+                            else:
+                                st.error(msg)
