@@ -580,7 +580,7 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# -------------------- 完整訂單編輯 / 領車 / 還車元件 --------------------
+# -------------------- 完整訂單編輯 / 領車 / 還車元件（連動里程） --------------------
 def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_prefix="edit"):
     bid = b["booking_id"]
     plate_options = [v["plate"] for v in active_vehicles]
@@ -600,6 +600,11 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             e_acc = st.text_input("其他配件", value=b["accessories"], key=f"{key_prefix}_acc_{bid}")
         with v3:
             e_maint = st.checkbox("維修單（紅色）", value=(b["status"] == "維修中"), key=f"{key_prefix}_mt_{bid}")
+
+        # 取得目前選定車輛的最新里程數（用來自動帶入領車里程預設值）
+        current_vehicle = next((v for v in active_vehicles if v["plate"] == e_plate), None)
+        current_vehicle_mil = current_vehicle["mileage"] if current_vehicle else ""
+        default_pk_mil = b["pickup_mileage"] if b["pickup_mileage"] else current_vehicle_mil
 
         dt1, dt2, dt3, dt4 = st.columns(4)
         with dt1:
@@ -622,7 +627,11 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             if st.button("複製預約取車日期", key=f"{key_prefix}_cppk_{bid}"):
                 st.session_state[f"{key_prefix}_pkdt_{bid}"] = f"{e_sd.isoformat()} {e_st.strftime('%H:%M')}"
             e_pk_dt = st.text_input("領車日期時間（YYYY-MM-DD HH:MM）", value=b["pickup_datetime"], key=f"{key_prefix}_pkdt_{bid}")
-            e_pk_mil = st.text_input("領車公里數 (KM)", value=b["pickup_mileage"], key=f"{key_prefix}_pkmi_{bid}")
+            e_pk_mil = st.text_input(
+                f"領車公里數 (KM)｜目前車表：{current_vehicle_mil or '-'}",
+                value=default_pk_mil,
+                key=f"{key_prefix}_pkmi_{bid}",
+            )
             pk_st_idx = STORE_OPTIONS.index(b["pickup_store"]) if b["pickup_store"] in STORE_OPTIONS else 0
             e_pk_store = st.selectbox("借出店", STORE_OPTIONS, index=pk_st_idx, key=f"{key_prefix}_pkst_{bid}")
             e_pk_staff = st.text_input("交車人", value=b["pickup_staff"], key=f"{key_prefix}_pksf_{bid}")
@@ -633,7 +642,11 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
             if st.button("複製預約還車日期", key=f"{key_prefix}_cprt_{bid}"):
                 st.session_state[f"{key_prefix}_rtdt_{bid}"] = f"{e_ed.isoformat()} {e_et.strftime('%H:%M')}"
             e_rt_dt = st.text_input("還車日期時間（YYYY-MM-DD HH:MM）", value=b["return_datetime"], key=f"{key_prefix}_rtdt_{bid}")
-            e_rt_mil = st.text_input("還車公里數 (KM)", value=b["return_mileage"], key=f"{key_prefix}_rtmi_{bid}")
+            e_rt_mil = st.text_input(
+                "還車公里數 (KM)（勾選已還後自動同步更新車輛最新里程）",
+                value=b["return_mileage"],
+                key=f"{key_prefix}_rtmi_{bid}",
+            )
             rt_st_idx = STORE_OPTIONS.index(b["return_store"]) if b["return_store"] in STORE_OPTIONS else 0
             e_rt_store = st.selectbox("還車店", STORE_OPTIONS, index=rt_st_idx, key=f"{key_prefix}_rtst_{bid}")
             e_rt_staff = st.text_input("點交人", value=b["return_staff"], key=f"{key_prefix}_rtsf_{bid}")
@@ -778,7 +791,18 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
                 }
                 ok, msg = update_booking_in_sheet(bid, updated_b)
                 if ok:
-                    st.success(f"已更新訂單 {bid}（狀態：{new_status}）！")
+                    msg_extra = ""
+                    # 若已還車且有填寫還車公里數，自動比對並同步更新車輛最新里程
+                    if e_ret and e_rt_mil.strip():
+                        new_mil = to_float(e_rt_mil)
+                        target_v = next((v for v in active_vehicles if v["plate"] == e_plate), None)
+                        if target_v and new_mil > to_float(target_v["mileage"]):
+                            v_updated = dict(target_v)
+                            v_updated["mileage"] = e_rt_mil.strip()
+                            v_ok, _ = update_vehicle_in_sheet(e_plate, v_updated)
+                            if v_ok:
+                                msg_extra = f"（已同步將 {e_plate} 最新里程更新為 {e_rt_mil.strip()} KM）"
+                    st.success(f"已更新訂單 {bid}（狀態：{new_status}）！{msg_extra}")
                     st.rerun()
                 else:
                     st.error(msg)
