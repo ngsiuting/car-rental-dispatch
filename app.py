@@ -121,7 +121,7 @@ def delete_vehicle_from_sheet(plate):
         get_vehicles.clear()
     return ok, msg
 
-# -------------------- SQLite 訂單資料庫（下一步再搬至 Google Sheets） --------------------
+# -------------------- SQLite 訂單資料庫 --------------------
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -295,6 +295,28 @@ def open_add_vehicle_dialog():
                 else:
                     st.error(msg)
 
+# -------------------- 唯讀顯示單台車輛訊息（不可更改） --------------------
+def render_vehicle_readonly(v):
+    company_display = f"{v['company']}（{v['tax_id']}）" if v["company"] else (v["tax_id"] or "-")
+    with st.container(border=True):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(f"**車款：** {v['model'] or '-'}")
+            st.markdown(f"**車號：** {v['plate'] or '-'}")
+            st.markdown(f"**公司 / 統編：** {company_display}")
+            st.markdown(f"**座位數 / 車型：** {v['seats'] or '-'}")
+            st.markdown(f"**車輛狀態：** {v['status'] or '-'}")
+        with c2:
+            st.markdown(f"**顏色：** {v['color'] or '-'}")
+            st.markdown(f"**年份：** {v['year'] or '-'}")
+            st.markdown(f"**目前里程數：** {v['mileage'] or '-'}")
+            st.markdown(f"**上次保養里程：** {v['last_service_mileage'] or '-'}")
+        with c3:
+            st.markdown(f"**保險到期日：** {v['insurance_due'] or '-'}")
+            st.markdown(f"**驗車到期日：** {v['inspection_due'] or '-'}")
+            st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
+            st.markdown(f"**備註：** {v['notes'] or '-'}")
+
 # -------------------- 單筆訂單編輯 / 刪除表單元件 --------------------
 def render_booking_editor(b, active_vehicles, key_prefix="edit"):
     plate_options = [v["plate"] for v in active_vehicles]
@@ -355,7 +377,7 @@ def render_booking_editor(b, active_vehicles, key_prefix="edit"):
             st.success("已刪除！")
             st.rerun()
 
-# -------------------- 單筆車輛編輯 / 刪除表單元件 --------------------
+# -------------------- 單筆車輛編輯 / 刪除表單元件（僅限車輛管理分頁） --------------------
 def render_vehicle_editor(v, key_prefix="vedit"):
     plate = v["plate"]
     current_company = v["company"] if v["company"] in COMPANY_NAMES else "未指定"
@@ -420,6 +442,8 @@ def render_vehicle_editor(v, key_prefix="vedit"):
         if del_v:
             ok, msg = delete_vehicle_from_sheet(plate)
             if ok:
+                if "plate" in st.query_params:
+                    del st.query_params["plate"]
                 st.success(f"已刪除 {plate}！")
                 st.rerun()
             else:
@@ -480,7 +504,7 @@ with tab_schedule:
                 &nbsp;&nbsp;
                 <span style="display:inline-block;width:12px;height:12px;background:#ef4444;border-radius:2px;margin-right:4px;"></span>維修中
                 &nbsp;&nbsp;
-                <span style="color:#64748b; font-size:12px;">（💡 點擊任一條訂單長條即可在下方查看 / 編輯該筆訂單）</span>
+                <span style="color:#64748b; font-size:12px;">（💡 點擊「車號」可檢視車輛訊息，點擊「訂單長條」可查看訂單詳情）</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -516,6 +540,21 @@ with tab_schedule:
             font-weight: 600;
             background-color: #f1f5f9;
             width: 90px;
+        }
+        a.plate-link {
+            color: #1d4ed8 !important;
+            text-decoration: none !important;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            height: 100%;
+            font-weight: 700;
+            transition: background-color 0.15s ease;
+        }
+        a.plate-link:hover {
+            background-color: #dbeafe;
+            text-decoration: underline !important;
         }
         .timeline-cell {
             position: relative;
@@ -614,7 +653,11 @@ with tab_schedule:
                 html += "<tr>"
                 if idx == 0:
                     html += f'<td class="model-col" rowspan="{rowspan}">{model_name}</td>'
-                html += f'<td class="plate-col">{plate}</td>'
+                html += (
+                    f'<td class="plate-col">'
+                    f'<a href="?plate={plate}" target="_self" class="plate-link" title="點我檢視 {plate} 車輛訊息">{plate}</a>'
+                    f'</td>'
+                )
 
                 v_bookings = []
                 for b in bookings:
@@ -656,6 +699,23 @@ with tab_schedule:
 
         html += "</tbody></table></div>"
         st.markdown(html, unsafe_allow_html=True)
+
+        # ---------- 點擊車號後顯示該台車的車輛訊息（唯讀） ----------
+        selected_plate = st.query_params.get("plate")
+        if selected_plate:
+            selected_v = next((v for v in all_vehicles if v["plate"] == selected_plate), None)
+            if selected_v:
+                st.divider()
+                vh_c1, vh_c2 = st.columns([4, 1])
+                with vh_c1:
+                    badge = "🟢" if selected_v["status"] == "可排車" else ("🟡" if selected_v["status"] == "長租中" else "⚪")
+                    st.subheader(f"🚘 車輛訊息：{badge} {selected_v['model']} ｜ {selected_v['plate']}（唯讀）")
+                with vh_c2:
+                    if st.button("✖️ 關閉車輛資訊", use_container_width=True):
+                        del st.query_params["plate"]
+                        st.rerun()
+
+                render_vehicle_readonly(selected_v)
 
         # ---------- 點擊長條後顯示該筆訂單詳情 ----------
         selected_id_str = st.query_params.get("booking_id")
