@@ -523,7 +523,6 @@ def render_ticket_card(row, sheet, section_prefix, all_customers, staff_opts):
                 st.error(f"⚠️ **紅單即將到期（剩餘 {days_left} 天）！**（到案日：{raw_due}），請於兩週內優先處理！")
 
         col_s, col_a, col_b, col_c = st.columns(4)
-        # 動態專員選單（保留舊紅單已離職專員防呆）
         card_staff_opts = list(staff_opts)
         raw_staff = str(row["負責專員"]).strip()
         if raw_staff and raw_staff not in card_staff_opts:
@@ -1197,6 +1196,7 @@ with st.sidebar:
 
     st.divider()
     menu_options = [
+        "🏠 今日待辦首頁",
         "📅 30天排車單",
         "📋 區間訂單明細",
         "🚘 車輛管理",
@@ -1239,8 +1239,88 @@ window_start_dt = datetime.combine(start_date, time(0, 0))
 window_end_dt = datetime.combine(end_date, time(23, 59))
 total_window_minutes = NUM_DAYS * 24 * 60
 
+# ==================== 頁面 0：今日待辦首頁 ====================
+if selected_menu == "🏠 今日待辦首頁":
+    tomorrow = today + timedelta(days=1)
+    user_store = current_user.get("store", "").strip()
+
+    # 快速切換：顯示全公司 or 只看本店據點
+    f_col1, f_col2 = st.columns([3, 1.5])
+    with f_col1:
+        st.caption(f"今天是 **{today.strftime('%Y/%m/%d')}**（週{weekday_map[today.weekday()]}）｜明天是 **{tomorrow.strftime('%Y/%m/%d')}**（週{weekday_map[tomorrow.weekday()]}）")
+    with f_col2:
+        if user_store:
+            scope = st.radio("顯示範圍", ["全公司", f"只看本店（{user_store}）"], horizontal=True, label_visibility="collapsed")
+            filter_store = user_store if scope.startswith("只看本店") else ""
+        else:
+            filter_store = ""
+
+    def _is_date_match(dt_str, target_date):
+        d = parse_dt_safe(dt_str)
+        return d is not None and d.date() == target_date
+
+    def _match_store(b, store_field):
+        if not filter_store:
+            return True
+        return b.get(store_field, "") == filter_store or b.get("location_code", "") == filter_store
+
+    today_pickups = [
+        b for b in bookings
+        if _is_date_match(b["start_datetime"], today) and b["status"] != "維修中" and _match_store(b, "pickup_store")
+    ]
+    today_returns = [
+        b for b in bookings
+        if _is_date_match(b["end_datetime"], today) and b["status"] != "維修中" and _match_store(b, "return_store")
+    ]
+    tmr_pickups = [
+        b for b in bookings
+        if _is_date_match(b["start_datetime"], tomorrow) and b["status"] != "維修中" and _match_store(b, "pickup_store")
+    ]
+    tmr_returns = [
+        b for b in bookings
+        if _is_date_match(b["end_datetime"], tomorrow) and b["status"] != "維修中" and _match_store(b, "return_store")
+    ]
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"📤 今日出車 ({today.strftime('%m/%d')})", f"{len(today_pickups)} 台")
+    k2.metric(f"📥 今日還車 ({today.strftime('%m/%d')})", f"{len(today_returns)} 台")
+    k3.metric(f"📤 明日出車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_pickups)} 台")
+    k4.metric(f"📥 明日還車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_returns)} 台")
+
+    st.divider()
+
+    def _render_daily_list(title, items, time_field, store_field, key_tag):
+        st.subheader(title)
+        if not items:
+            st.caption("目前沒有排定車輛。")
+            return
+        for b in items:
+            icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else "⚪")
+            t_str = b[time_field][11:16] if len(b[time_field]) >= 16 else b[time_field]
+            store_str = b[store_field] or "未指定店點"
+            label = (
+                f"{icon} **{t_str}** ｜ 車號：`{b['vehicle_plate']}` ｜ "
+                f"【{b['status']}】｜ {b['customer_name'] or '-'} ｜ {store_str} ｜ 📞 {b['phone'] or '-'}"
+            )
+            with st.expander(label):
+                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix=key_tag)
+
+    col_t1, col_t2 = st.columns(2)
+    with col_t1:
+        _render_daily_list(f"📤 今天要出車（{today.strftime('%Y/%m/%d')}）", today_pickups, "start_datetime", "pickup_store", "home_tp")
+    with col_t2:
+        _render_daily_list(f"📥 今天要還車（{today.strftime('%Y/%m/%d')}）", today_returns, "end_datetime", "return_store", "home_tr")
+
+    st.divider()
+
+    col_m1, col_m2 = st.columns(2)
+    with col_m1:
+        _render_daily_list(f"📤 明天要出車（{tomorrow.strftime('%Y/%m/%d')}）", tmr_pickups, "start_datetime", "pickup_store", "home_mp")
+    with col_m2:
+        _render_daily_list(f"📥 明天要還車（{tomorrow.strftime('%Y/%m/%d')}）", tmr_returns, "end_datetime", "return_store", "home_mr")
+
 # ==================== 頁面 1：30天排車單 ====================
-if selected_menu == "📅 30天排車單":
+elif selected_menu == "📅 30天排車單":
     if not vehicles:
         st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛。")
     else:
