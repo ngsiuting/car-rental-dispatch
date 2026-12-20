@@ -1244,7 +1244,6 @@ if selected_menu == "🏠 今日待辦首頁":
     tomorrow = today + timedelta(days=1)
     user_store = current_user.get("store", "").strip()
 
-    # 快速切換：顯示全公司 or 只看本店據點
     f_col1, f_col2 = st.columns([3, 1.5])
     with f_col1:
         st.caption(f"今天是 **{today.strftime('%Y/%m/%d')}**（週{weekday_map[today.weekday()]}）｜明天是 **{tomorrow.strftime('%Y/%m/%d')}**（週{weekday_map[tomorrow.weekday()]}）")
@@ -1264,6 +1263,12 @@ if selected_menu == "🏠 今日待辦首頁":
             return True
         return b.get(store_field, "") == filter_store or b.get("location_code", "") == filter_store
 
+    # ---------- 計算目前在庫車輛（可排車總數 - 出租中 - 維修中） ----------
+    schedulable_plates = {v["plate"] for v in all_vehicles if v["status"] == "可排車"}
+    rented_plates = {b["vehicle_plate"] for b in bookings if b["status"] == "出租中" and b["vehicle_plate"] in schedulable_plates}
+    maint_plates = {b["vehicle_plate"] for b in bookings if b["status"] == "維修中" and b["vehicle_plate"] in schedulable_plates and b["vehicle_plate"] not in rented_plates}
+    in_stock_plates = sorted(list(schedulable_plates - rented_plates - maint_plates))
+
     today_pickups = [
         b for b in bookings
         if _is_date_match(b["start_datetime"], today) and b["status"] != "維修中" and _match_store(b, "pickup_store")
@@ -1281,15 +1286,49 @@ if selected_menu == "🏠 今日待辦首頁":
         if _is_date_match(b["end_datetime"], tomorrow) and b["status"] != "維修中" and _match_store(b, "return_store")
     ]
 
-    k1, k2, k3, k4 = st.columns(4)
+    # 頂部 5 張數據卡片
+    k0, k1, k2, k3, k4 = st.columns(5)
+    k0.metric(
+        "🏢 目前在庫車輛",
+        f"{len(in_stock_plates)} 台",
+        help=f"可排車總數 {len(schedulable_plates)} - 出租中 {len(rented_plates)} - 維修中 {len(maint_plates)}",
+    )
+    k0.caption(f"可排 {len(schedulable_plates)} - 出租 {len(rented_plates)} - 維修 {len(maint_plates)}")
     k1.metric(f"📤 今日出車 ({today.strftime('%m/%d')})", f"{len(today_pickups)} 台")
     k2.metric(f"📥 今日還車 ({today.strftime('%m/%d')})", f"{len(today_returns)} 台")
     k3.metric(f"📤 明日出車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_pickups)} 台")
     k4.metric(f"📥 明日還車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_returns)} 台")
 
+    with st.expander(f"🚘 查看目前在庫可調度車號（共 {len(in_stock_plates)} 台）", expanded=False):
+        if not in_stock_plates:
+            st.warning("目前沒有在庫車輛，所有可排車輛皆在出租中或維修中！")
+        else:
+            st.write("、".join([f"`{p}`" for p in in_stock_plates]))
+
     st.divider()
 
-    def _render_daily_list(title, items, time_field, store_field, key_tag):
+    # 整理狀態寫回 Google 試算表（使用 notes 欄位加註【已整理】）
+    def _toggle_prepared(b, checked):
+        raw_notes = str(b.get("notes", "") or "")
+        tag = "【已整理】"
+        if checked:
+            new_notes = raw_notes if tag in raw_notes else (f"{tag} {raw_notes}".strip())
+        else:
+            new_notes = raw_notes.replace(tag, "").strip()
+
+        updated_b = dict(b)
+        updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
+        updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
+        updated_b["phone"] = protect_phone_for_sheet(b["phone"])
+        updated_b["notes"] = new_notes
+        ok, msg = update_booking_in_sheet(b["booking_id"], updated_b)
+        if ok:
+            st.toast(f"已更新 {b['vehicle_plate']} 為：{'✅ 已整理' if checked else '⬜ 未整理'}")
+            st.rerun()
+        else:
+            st.error(msg)
+
+    def _render_daily_list(title, items, time_field, store_field, key_tag, show_prepare_check=False):
         st.subheader(title)
         if not items:
             st.caption("目前沒有排定車輛。")
@@ -1298,12 +1337,32 @@ if selected_menu == "🏠 今日待辦首頁":
             icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else "⚪")
             t_str = b[time_field][11:16] if len(b[time_field]) >= 16 else b[time_field]
             store_str = b[store_field] or "未指定店點"
+
+            is_prepared = "【已整理】" in str(b.get("notes", ""))
+            prep_badge = " ✅ 已整理" if (show_prepare_check and is_prepared) else (" ⬜ 未整理" if show_prepare_check else "")
+
             label = (
-                f"{icon} **{t_str}** ｜ 車號：`{b['vehicle_plate']}` ｜ "
+                f"{icon} **{t_str}** ｜ 車號：`{b['vehicle_plate']}`{prep_badge} ｜ "
                 f"【{b['status']}】｜ {b['customer_name'] or '-'} ｜ {store_str} ｜ 📞 {b['phone'] or '-'}"
             )
-            with st.expander(label):
-                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix=key_tag)
+
+            if show_prepare_check:
+                chk_col, exp_col = st.columns([0.18, 0.82])
+                with chk_col:
+                    st.write("")
+                    new_chk = st.checkbox(
+                        "已整理",
+                        value=is_prepared,
+                        key=f"{key_tag}_prep_{b['booking_id']}",
+                    )
+                    if new_chk != is_prepared:
+                        _toggle_prepared(b, new_chk)
+                with exp_col:
+                    with st.expander(label):
+                        render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix=key_tag)
+            else:
+                with st.expander(label):
+                    render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix=key_tag)
 
     col_t1, col_t2 = st.columns(2)
     with col_t1:
@@ -1315,7 +1374,11 @@ if selected_menu == "🏠 今日待辦首頁":
 
     col_m1, col_m2 = st.columns(2)
     with col_m1:
-        _render_daily_list(f"📤 明天要出車（{tomorrow.strftime('%Y/%m/%d')}）", tmr_pickups, "start_datetime", "pickup_store", "home_mp")
+        _render_daily_list(
+            f"📤 明天要出車（{tomorrow.strftime('%Y/%m/%d')}）",
+            tmr_pickups, "start_datetime", "pickup_store", "home_mp",
+            show_prepare_check=True,
+        )
     with col_m2:
         _render_daily_list(f"📥 明天要還車（{tomorrow.strftime('%Y/%m/%d')}）", tmr_returns, "end_datetime", "return_store", "home_mr")
 
