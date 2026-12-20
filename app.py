@@ -118,24 +118,6 @@ def delete_booking(booking_id):
 
 init_db()
 
-# -------------------- 介面標題與共用篩選 --------------------
-st.title("🚗 租車系統 - 整月矩陣排車單")
-
-col_y, col_m, col_filter = st.columns([1, 1, 2])
-today = date.today()
-with col_y:
-    selected_year = st.number_input("年份", min_value=2024, max_value=2035, value=today.year)
-with col_m:
-    selected_month = st.selectbox("月份", list(range(1, 13)), index=today.month - 1)
-
-all_vehicles = get_vehicles()
-models = ["全部車款"] + sorted(list(set(v["model"] for v in all_vehicles)))
-with col_filter:
-    selected_model = st.selectbox("篩選車款", models)
-
-vehicles = all_vehicles if selected_model == "全部車款" else [v for v in all_vehicles if v["model"] == selected_model]
-bookings = get_bookings()
-
 STATUS_OPTIONS = ["已預約", "出租中", "維修中"]
 STATUS_COLORS = {
     "已預約": "#3b82f6",   # 藍
@@ -143,9 +125,9 @@ STATUS_COLORS = {
     "維修中": "#ef4444",   # 紅
 }
 
-# -------------------- 側邊欄：新增排車 --------------------
-with st.sidebar:
-    st.header("➕ 新增排車 / 預約")
+# -------------------- 彈出視窗：新增排車 --------------------
+@st.dialog("➕ 新增排車 / 預約")
+def open_add_booking_dialog(all_vehicles, default_year, default_month):
     with st.form("add_booking_form", clear_on_submit=True):
         plate_options = [v["plate"] for v in all_vehicles]
         f_plate = st.selectbox("選擇車號", plate_options)
@@ -153,10 +135,10 @@ with st.sidebar:
 
         c1, c2 = st.columns(2)
         with c1:
-            f_start_date = st.date_input("取車日期", value=date(selected_year, selected_month, 1))
+            f_start_date = st.date_input("取車日期", value=date(default_year, default_month, 1))
             f_start_time = st.time_input("取車時間", value=time(9, 0))
         with c2:
-            f_end_date = st.date_input("還車日期", value=date(selected_year, selected_month, 1))
+            f_end_date = st.date_input("還車日期", value=date(default_year, default_month, 1))
             f_end_time = st.time_input("還車時間", value=time(18, 0))
 
         f_loc = st.text_input("地點代碼/短標籤（如 K港、T港、KLOOK、長租）")
@@ -164,7 +146,7 @@ with st.sidebar:
         f_phone = st.text_input("聯絡電話")
         f_notes = st.text_area("備註")
 
-        submitted = st.form_submit_button("儲存排車單", use_container_width=True)
+        submitted = st.form_submit_button("儲存排車單", use_container_width=True, type="primary")
         if submitted:
             start_dt_str = f"{f_start_date.isoformat()} {f_start_time.strftime('%H:%M')}"
             end_dt_str = f"{f_end_date.isoformat()} {f_end_time.strftime('%H:%M')}"
@@ -179,7 +161,7 @@ with st.sidebar:
                     st.error(msg)
 
 # -------------------- 單筆訂單編輯 / 刪除表單元件 --------------------
-def render_booking_editor(b, key_prefix="edit"):
+def render_booking_editor(b, all_vehicles, key_prefix="edit"):
     plate_options = [v["plate"] for v in all_vehicles]
     with st.form(f"{key_prefix}_form_{b['id']}"):
         ec1, ec2 = st.columns(2)
@@ -234,6 +216,34 @@ def render_booking_editor(b, key_prefix="edit"):
                 del st.query_params["booking_id"]
             st.success("已刪除！")
             st.rerun()
+
+# -------------------- 介面標題與右側加號按鈕 --------------------
+all_vehicles = get_vehicles()
+today = date.today()
+
+title_col, add_btn_col = st.columns([5, 1])
+with title_col:
+    st.title("🚗 租車系統 - 整月矩陣排車單")
+with add_btn_col:
+    st.write("")
+    st.write("")
+    add_clicked = st.button("➕ 新增排車", use_container_width=True, type="primary")
+
+col_y, col_m, col_filter = st.columns([1, 1, 2])
+with col_y:
+    selected_year = st.number_input("年份", min_value=2024, max_value=2035, value=today.year)
+with col_m:
+    selected_month = st.selectbox("月份", list(range(1, 13)), index=today.month - 1)
+
+models = ["全部車款"] + sorted(list(set(v["model"] for v in all_vehicles)))
+with col_filter:
+    selected_model = st.selectbox("篩選車款", models)
+
+if add_clicked:
+    open_add_booking_dialog(all_vehicles, selected_year, selected_month)
+
+vehicles = all_vehicles if selected_model == "全部車款" else [v for v in all_vehicles if v["model"] == selected_model]
+bookings = get_bookings()
 
 # -------------------- 分頁切換：排車單 vs 訂單明細 --------------------
 tab_schedule, tab_list = st.tabs(["📅 整月排車單", "📋 當月訂單明細"])
@@ -450,7 +460,7 @@ with tab_schedule:
                     del st.query_params["booking_id"]
                     st.rerun()
 
-            render_booking_editor(selected_b, key_prefix="clicked")
+            render_booking_editor(selected_b, all_vehicles, key_prefix="clicked")
 
 with tab_list:
     st.subheader("📋 當月訂單明細（查看 / 編輯 / 刪除）")
@@ -465,10 +475,10 @@ with tab_list:
             month_bookings.append(b)
 
     if not month_bookings:
-        st.info("這個月份目前還沒有排車紀錄，可以從左側邊欄新增第一筆！")
+        st.info("這個月份目前還沒有排車紀錄，可以點右上角的「➕ 新增排車」加入第一筆！")
     else:
         for b in month_bookings:
             with st.expander(
                 f"【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['location_code'] or '無標籤'}"
             ):
-                render_booking_editor(b, key_prefix="tab")
+                render_booking_editor(b, all_vehicles, key_prefix="tab")
