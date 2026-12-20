@@ -40,6 +40,8 @@ STATUS_COLORS = {
     "維修中": "#ef4444",   # 紅
 }
 VEHICLE_STATUS_OPTIONS = ["可排車", "長租中", "停用報廢"]
+VEHICLE_BRANCH_OPTIONS = ["總公司", "台北", "左營"]
+BRANCH_FILTER_OPTIONS = ["全部分區", "台北", "左營", "總公司"]
 SEAT_OPTIONS = ["九座", "七座", "五座", "其他"]
 STORE_OPTIONS = ["未指定", "左營", "高雄", "小港", "燕巢", "板橋", "台北車站", "桃園機場"]
 ROLE_OPTIONS = ["員工", "管理員"]
@@ -56,6 +58,17 @@ COMPANY_MAP = {
     "尚御租賃有限公司": "96776000",
 }
 COMPANY_NAMES = list(COMPANY_MAP.keys())
+
+def get_default_branch_for_user(user):
+    """依員工所屬據點決定預設檢視分區"""
+    if user.get("role") == "管理員":
+        return "全部分區"
+    store = str(user.get("store", "")).strip()
+    if store in ("板橋", "台北車站", "桃園機場"):
+        return "台北"
+    if store in ("左營", "高雄", "小港", "燕巢"):
+        return "左營"
+    return "全部分區"
 
 def get_booking_bar_colors(b):
     """依據訂單狀態與據點回傳 (背景色, 文字色)"""
@@ -285,6 +298,8 @@ current_user = st.session_state["current_user"]
 is_admin = current_user["role"] == "管理員"
 staff_name = current_user["name"]
 current_username = current_user["username"]
+default_branch = get_default_branch_for_user(current_user)
+default_branch_idx = BRANCH_FILTER_OPTIONS.index(default_branch)
 
 # -------------------- Google Sheets：vehicles --------------------
 @st.cache_data(ttl=30)
@@ -295,9 +310,12 @@ def get_vehicles():
         plate = str(r.get("plate", "")).strip()
         if not plate:
             continue
+        raw_branch = str(r.get("branch", "")).strip()
+        branch = raw_branch if raw_branch in VEHICLE_BRANCH_OPTIONS else "總公司"
         vehicles.append({
             "model": str(r.get("model", "")).strip(),
             "plate": plate,
+            "branch": branch,
             "company": str(r.get("company", "")).strip(),
             "tax_id": str(r.get("tax_id", "")).strip(),
             "seats": str(r.get("seats", "")).strip(),
@@ -311,7 +329,7 @@ def get_vehicles():
             "status": str(r.get("status", "可排車")).strip() or "可排車",
             "notes": str(r.get("notes", "")).strip(),
         })
-    vehicles.sort(key=lambda x: (x["model"], x["plate"]))
+    vehicles.sort(key=lambda x: (x["branch"], x["model"], x["plate"]))
     return vehicles
 
 def add_vehicle_to_sheet(data_dict):
@@ -846,14 +864,15 @@ def open_add_vehicle_dialog():
         c1, c2 = st.columns(2)
         with c1:
             v_model = st.text_input("車款 *（如 STARIA九座、VIOS）")
+            v_branch = st.selectbox("所屬分區 *", VEHICLE_BRANCH_OPTIONS)
             v_company = st.selectbox("公司名字（統編自動帶入）", COMPANY_NAMES, format_func=format_company_option)
             v_seats = st.selectbox("座位數 / 車型分類", SEAT_OPTIONS)
             v_year = st.text_input("年份")
             v_last_srv = st.text_input("上次保養里程")
             v_insp_due = st.text_input("驗車到期日（如 2027-05-01）")
-            v_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS)
         with c2:
             v_plate = st.text_input("車號 *（如 RAP-3871）")
+            v_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS)
             st.caption(f"對應統編：**{COMPANY_MAP.get(v_company) or '（未指定）'}**")
             v_color = st.text_input("顏色")
             v_mileage = st.text_input("目前里程數")
@@ -866,6 +885,7 @@ def open_add_vehicle_dialog():
             else:
                 ok, msg = add_vehicle_to_sheet({
                     "model": v_model.strip(), "plate": v_plate.strip(),
+                    "branch": v_branch,
                     "company": "" if v_company == "未指定" else v_company, "tax_id": COMPANY_MAP.get(v_company, ""),
                     "seats": v_seats, "color": v_color.strip(), "year": v_year.strip(),
                     "mileage": v_mileage.strip(), "last_service_mileage": v_last_srv.strip(),
@@ -873,7 +893,7 @@ def open_add_vehicle_dialog():
                     "inspection_mileage": v_insp_mil.strip(), "status": v_status, "notes": v_notes.strip(),
                 })
                 if ok:
-                    st.success(f"已新增 {v_plate}！")
+                    st.success(f"已新增 {v_plate}（{v_branch}）！")
                     st.rerun()
                 else:
                     st.error(msg)
@@ -946,10 +966,11 @@ def render_vehicle_readonly(v):
         with c1:
             st.markdown(f"**車款：** {v['model'] or '-'}")
             st.markdown(f"**車號：** {v['plate'] or '-'}")
+            st.markdown(f"**所屬分區：** {v.get('branch', '總公司')}")
             st.markdown(f"**公司 / 統編：** {company_display}")
             st.markdown(f"**座位數 / 車型：** {v['seats'] or '-'}")
-            st.markdown(f"**車輛狀態：** {v['status'] or '-'}")
         with c2:
+            st.markdown(f"**車輛狀態：** {v['status'] or '-'}")
             st.markdown(f"**顏色：** {v['color'] or '-'}")
             st.markdown(f"**年份：** {v['year'] or '-'}")
             st.markdown(f"**目前里程數：** {v['mileage'] or '-'}")
@@ -1161,18 +1182,20 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
 def render_vehicle_editor(v, key_prefix="vedit"):
     plate = v["plate"]
     current_company = v["company"] if v["company"] in COMPANY_NAMES else "未指定"
+    current_branch = v.get("branch", "總公司") if v.get("branch", "總公司") in VEHICLE_BRANCH_OPTIONS else "總公司"
     with st.form(f"{key_prefix}_form_{plate}"):
         c1, c2 = st.columns(2)
         with c1:
             e_model = st.text_input("車款", value=v["model"], key=f"{key_prefix}_m_{plate}")
+            e_branch = st.selectbox("所屬分區", VEHICLE_BRANCH_OPTIONS, index=VEHICLE_BRANCH_OPTIONS.index(current_branch), key=f"{key_prefix}_br_{plate}")
             e_company = st.selectbox("公司名字（統編自動帶入）", COMPANY_NAMES, index=COMPANY_NAMES.index(current_company), format_func=format_company_option, key=f"{key_prefix}_co_{plate}")
             e_seats = st.selectbox("座位數 / 車型分類", SEAT_OPTIONS, index=SEAT_OPTIONS.index(v["seats"]) if v["seats"] in SEAT_OPTIONS else 0, key=f"{key_prefix}_s_{plate}")
             e_year = st.text_input("年份", value=v["year"], key=f"{key_prefix}_y_{plate}")
             e_last_srv = st.text_input("上次保養里程", value=v["last_service_mileage"], key=f"{key_prefix}_ls_{plate}")
             e_insp_due = st.text_input("驗車到期日", value=v["inspection_due"], key=f"{key_prefix}_ind_{plate}")
-            e_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS, index=VEHICLE_STATUS_OPTIONS.index(v["status"]) if v["status"] in VEHICLE_STATUS_OPTIONS else 0, key=f"{key_prefix}_st_{plate}")
         with c2:
             st.text_input("車號（不可修改）", value=plate, disabled=True, key=f"{key_prefix}_pl_{plate}")
+            e_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS, index=VEHICLE_STATUS_OPTIONS.index(v["status"]) if v["status"] in VEHICLE_STATUS_OPTIONS else 0, key=f"{key_prefix}_st_{plate}")
             st.text_input("統編（依公司自動帶入）", value=COMPANY_MAP.get(e_company, v["tax_id"]), disabled=True, key=f"{key_prefix}_tx_{plate}")
             e_color = st.text_input("顏色", value=v["color"], key=f"{key_prefix}_cl_{plate}")
             e_mileage = st.text_input("目前里程數", value=v["mileage"], key=f"{key_prefix}_mi_{plate}")
@@ -1185,6 +1208,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
         if save_v:
             ok, msg = update_vehicle_in_sheet(plate, {
                 "model": e_model.strip(), "plate": plate,
+                "branch": e_branch,
                 "company": "" if e_company == "未指定" else e_company, "tax_id": COMPANY_MAP.get(e_company, ""),
                 "seats": e_seats, "color": e_color.strip(), "year": e_year.strip(),
                 "mileage": e_mileage.strip(), "last_service_mileage": e_last_srv.strip(),
@@ -1192,7 +1216,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
                 "inspection_mileage": e_insp_mil.strip(), "status": e_status, "notes": e_notes.strip(),
             })
             if ok:
-                st.success(f"已更新 {plate}！")
+                st.success(f"已更新 {plate}（{e_branch}）！")
                 st.rerun()
             else:
                 st.error(msg)
@@ -1297,25 +1321,36 @@ weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
 st.title(selected_menu)
 
 if selected_menu in ("📅 30天排車單", "📋 區間訂單明細"):
-    col_date, col_range, col_filter = st.columns([1.2, 1.5, 2])
+    col_date, col_range, col_branch, col_filter = st.columns([1.2, 1.4, 1.1, 1.5])
     with col_date:
         start_date = st.date_input("開始日期（往後顯示 30 天）", value=today)
     with col_range:
         end_date = start_date + timedelta(days=NUM_DAYS - 1)
         st.write(""); st.write("")
-        st.caption(f"📅 顯示區間：**{start_date.strftime('%Y/%m/%d')}** ～ **{end_date.strftime('%Y/%m/%d')}**")
-    models = ["全部車款"] + sorted(list(set(v["model"] for v in active_vehicles)))
+        st.caption(f"📅 區間：**{start_date.strftime('%Y/%m/%d')}** ～ **{end_date.strftime('%Y/%m/%d')}**")
+    with col_branch:
+        selected_branch = st.selectbox("所屬分區", BRANCH_FILTER_OPTIONS, index=default_branch_idx, key="top_branch_filter")
+    branch_active_vehicles = (
+        active_vehicles if selected_branch == "全部分區"
+        else [v for v in active_vehicles if v.get("branch", "總公司") == selected_branch]
+    )
+    models = ["全部車款"] + sorted(list(set(v["model"] for v in branch_active_vehicles)))
     with col_filter:
         selected_model = st.selectbox("篩選車款", models)
 else:
     start_date = today
     end_date = start_date + timedelta(days=NUM_DAYS - 1)
+    selected_branch = "全部分區"
+    branch_active_vehicles = active_vehicles
     selected_model = "全部車款"
 
 if add_clicked:
     open_add_booking_dialog(active_vehicles, all_customers, bookings, start_date)
 
-vehicles = active_vehicles if selected_model == "全部車款" else [v for v in active_vehicles if v["model"] == selected_model]
+vehicles = (
+    branch_active_vehicles if selected_model == "全部車款"
+    else [v for v in branch_active_vehicles if v["model"] == selected_model]
+)
 date_list = [start_date + timedelta(days=i) for i in range(NUM_DAYS)]
 window_start_dt = datetime.combine(start_date, time(0, 0))
 window_end_dt = datetime.combine(end_date, time(23, 59))
@@ -1324,52 +1359,56 @@ total_window_minutes = NUM_DAYS * 24 * 60
 # ==================== 頁面 0：今日待辦首頁 ====================
 if selected_menu == "🏠 今日待辦首頁":
     tomorrow = today + timedelta(days=1)
-    user_store = current_user.get("store", "").strip()
 
-    f_col1, f_col2 = st.columns([3, 1.5])
+    f_col1, f_col2 = st.columns([2.5, 2])
     with f_col1:
         st.caption(f"今天是 **{today.strftime('%Y/%m/%d')}**（週{weekday_map[today.weekday()]}）｜明天是 **{tomorrow.strftime('%Y/%m/%d')}**（週{weekday_map[tomorrow.weekday()]}）")
     with f_col2:
-        if user_store:
-            scope = st.radio("顯示範圍", ["全公司", f"只看本店（{user_store}）"], horizontal=True, label_visibility="collapsed")
-            filter_store = user_store if scope.startswith("只看本店") else ""
-        else:
-            filter_store = ""
+        home_branch = st.radio(
+            "檢視分區",
+            BRANCH_FILTER_OPTIONS,
+            index=default_branch_idx,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="home_branch_radio",
+        )
 
     def _is_date_match(dt_str, target_date):
         d = parse_dt_safe(dt_str)
         return d is not None and d.date() == target_date
 
-    def _match_store(b, store_field):
-        if not filter_store:
-            return True
-        return b.get(store_field, "") == filter_store or b.get("location_code", "") == filter_store
+    # 依所屬分區篩選車輛
+    home_vehicles = (
+        all_vehicles if home_branch == "全部分區"
+        else [v for v in all_vehicles if v.get("branch", "總公司") == home_branch]
+    )
+    home_plate_set = {v["plate"] for v in home_vehicles}
 
-    schedulable_plates = {v["plate"] for v in all_vehicles if v["status"] == "可排車"}
+    schedulable_plates = {v["plate"] for v in home_vehicles if v["status"] == "可排車"}
     rented_plates = {b["vehicle_plate"] for b in bookings if b["status"] == "出租中" and b["vehicle_plate"] in schedulable_plates}
     maint_plates = {b["vehicle_plate"] for b in bookings if b["status"] == "維修中" and b["vehicle_plate"] in schedulable_plates and b["vehicle_plate"] not in rented_plates}
     in_stock_plates = sorted(list(schedulable_plates - rented_plates - maint_plates))
 
     today_pickups = [
         b for b in bookings
-        if _is_date_match(b["start_datetime"], today) and b["status"] != "維修中" and _match_store(b, "pickup_store")
+        if _is_date_match(b["start_datetime"], today) and b["status"] != "維修中" and b["vehicle_plate"] in home_plate_set
     ]
     today_returns = [
         b for b in bookings
-        if _is_date_match(b["end_datetime"], today) and b["status"] != "維修中" and _match_store(b, "return_store")
+        if _is_date_match(b["end_datetime"], today) and b["status"] != "維修中" and b["vehicle_plate"] in home_plate_set
     ]
     tmr_pickups = [
         b for b in bookings
-        if _is_date_match(b["start_datetime"], tomorrow) and b["status"] != "維修中" and _match_store(b, "pickup_store")
+        if _is_date_match(b["start_datetime"], tomorrow) and b["status"] != "維修中" and b["vehicle_plate"] in home_plate_set
     ]
     tmr_returns = [
         b for b in bookings
-        if _is_date_match(b["end_datetime"], tomorrow) and b["status"] != "維修中" and _match_store(b, "return_store")
+        if _is_date_match(b["end_datetime"], tomorrow) and b["status"] != "維修中" and b["vehicle_plate"] in home_plate_set
     ]
 
     k0, k1, k2, k3, k4 = st.columns(5)
     k0.metric(
-        "🏢 目前在庫車輛",
+        f"🏢 {home_branch}在庫車輛",
         f"{len(in_stock_plates)} 台",
         help=f"可排車總數 {len(schedulable_plates)} - 出租中 {len(rented_plates)} - 維修中 {len(maint_plates)}",
     )
@@ -1379,7 +1418,7 @@ if selected_menu == "🏠 今日待辦首頁":
     k3.metric(f"📤 明日出車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_pickups)} 台")
     k4.metric(f"📥 明日還車 ({tomorrow.strftime('%m/%d')})", f"{len(tmr_returns)} 台")
 
-    with st.expander(f"🚘 查看目前在庫可調度車號（共 {len(in_stock_plates)} 台）", expanded=False):
+    with st.expander(f"🚘 查看「{home_branch}」目前在庫可調度車號（共 {len(in_stock_plates)} 台）", expanded=False):
         if not in_stock_plates:
             st.warning("目前沒有在庫車輛，所有可排車輛皆在出租中或維修中！")
         else:
@@ -1470,7 +1509,7 @@ if selected_menu == "🏠 今日待辦首頁":
 # ==================== 頁面 1：30天排車單 ====================
 elif selected_menu == "📅 30天排車單":
     if not vehicles:
-        st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛。")
+        st.info(f"「{selected_branch}」目前沒有符合篩選條件的可排車輛。")
     else:
         st.markdown(
             """
@@ -1575,17 +1614,18 @@ elif selected_menu == "📅 30天排車單":
 # ==================== 頁面 2：區間訂單明細 ====================
 elif selected_menu == "📋 區間訂單明細":
     lc1, lc2 = st.columns([4, 1])
-    with lc1: st.caption(f"區間：{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}")
+    with lc1: st.caption(f"分區：{selected_branch} ｜ 區間：{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}")
     with lc2:
         if st.button("🔄 重新整理訂單", use_container_width=True, key="refresh_bookings"):
             get_bookings.clear(); st.rerun()
+    filtered_plate_set = {v["plate"] for v in vehicles}
     window_bookings = [
         b for b in bookings
         if parse_dt_safe(b["end_datetime"]) > window_start_dt and parse_dt_safe(b["start_datetime"]) < window_end_dt
-        and (selected_model == "全部車款" or any(v["plate"] == b["vehicle_plate"] for v in vehicles))
+        and b["vehicle_plate"] in filtered_plate_set
     ]
     if not window_bookings:
-        st.info("這個 30 天區間內目前還沒有排車紀錄。")
+        st.info("這個區間與分區內目前還沒有排車紀錄。")
     else:
         for b in window_bookings:
             icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else ("⚪" if b["status"] == "已還車" else "🔴"))
@@ -1597,23 +1637,34 @@ elif selected_menu == "📋 區間訂單明細":
 # ==================== 頁面 3：車輛管理 ====================
 elif selected_menu == "🚘 車輛管理":
     if is_admin:
-        vh1, vh2, vh3 = st.columns([4, 1, 1])
-        with vh1: st.caption("管理員可新增、編輯與刪除車輛")
+        vh1, vh2, vh3, vh4 = st.columns([2.5, 1.5, 1, 1])
+        with vh1: st.caption("管理員可新增、編輯與刪除車輛（支援台北 / 左營 / 總公司分區）")
         with vh2:
+            vm_branch = st.selectbox("篩選分區", BRANCH_FILTER_OPTIONS, index=0, label_visibility="collapsed", key="vm_branch_sel")
+        with vh3:
             if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles"):
                 get_vehicles.clear(); st.rerun()
-        with vh3:
+        with vh4:
             if st.button("➕ 新增車輛", use_container_width=True, type="primary"): open_add_vehicle_dialog()
     else:
-        vh1, vh2 = st.columns([5, 1])
+        vh1, vh2, vh3 = st.columns([3.5, 1.5, 1])
         with vh1: st.caption("一般員工僅供查看")
         with vh2:
+            vm_branch = st.selectbox("篩選分區", BRANCH_FILTER_OPTIONS, index=default_branch_idx, label_visibility="collapsed", key="vm_branch_ro")
+        with vh3:
             if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles_ro"):
                 get_vehicles.clear(); st.rerun()
-    for v in all_vehicles:
+
+    display_vehicles = (
+        all_vehicles if vm_branch == "全部分區"
+        else [v for v in all_vehicles if v.get("branch", "總公司") == vm_branch]
+    )
+    st.caption(f"目前顯示 **{len(display_vehicles)}** 台車輛（分區：{vm_branch}）")
+    for v in display_vehicles:
         badge = "🟢" if v["status"] == "可排車" else ("🟡" if v["status"] == "長租中" else "⚪")
         comp = f"{v['company']}（{v['tax_id']}）" if v["company"] else "未指定公司"
-        with st.expander(f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {comp} ｜ 里程：{v['mileage'] or '-'}"):
+        br_lbl = v.get("branch", "總公司")
+        with st.expander(f"{badge} 【{br_lbl}｜{v['status']}】{v['model']} ｜ {v['plate']} ｜ {comp} ｜ 里程：{v['mileage'] or '-'}"):
             if is_admin: render_vehicle_editor(v, key_prefix="vedit")
             else: render_vehicle_readonly(v)
 
