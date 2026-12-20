@@ -744,6 +744,13 @@ def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, defaul
         is_maint = st.checkbox("設為維修單（紅色）", value=False, key="nb_maint")
         f_end_date = st.date_input("預約還車日期", value=default_start_date, key="nb_ed")
         f_end_time = st.time_input("預約還車時間", value=time(18, 0), key="nb_et")
+
+    st1, st2 = st.columns(2)
+    with st1:
+        f_pk_store = st.selectbox("取車地點（借出店）", STORE_OPTIONS, key="nb_pk_store")
+    with st2:
+        f_rt_store = st.selectbox("還車地點（還車店）", STORE_OPTIONS, key="nb_rt_store")
+
     f_acc = st.text_input("其他配件", key="nb_acc")
 
     st.markdown("##### 2. 租用人資訊")
@@ -770,7 +777,7 @@ def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, defaul
         f_phone = st.text_input("聯絡電話", value=d_phone, key=f"nb_ph_{sel_cust}")
         f_loc_code = st.text_input(
             "排車表短標籤（留空自動帶入來源）",
-            placeholder=f_source if f_source != "門市訂單" else "如 左營",
+            placeholder=f_source if f_source != "門市訂單" else (f_pk_store if f_pk_store != "未指定" else "如 左營"),
             key="nb_loc_code",
         )
 
@@ -807,8 +814,12 @@ def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, defaul
                 "end_datetime": protect_text_for_sheet(e_str),
                 "accessories": f_acc.strip(),
                 "status": "維修中" if is_maint else "已預約",
-                "picked_up": "FALSE", "pickup_datetime": "", "pickup_mileage": "", "pickup_store": "", "pickup_staff": "",
-                "returned": "FALSE", "return_datetime": "", "return_mileage": "", "return_store": "", "return_staff": "",
+                "picked_up": "FALSE", "pickup_datetime": "", "pickup_mileage": "",
+                "pickup_store": "" if f_pk_store == "未指定" else f_pk_store,
+                "pickup_staff": "",
+                "returned": "FALSE", "return_datetime": "", "return_mileage": "",
+                "return_store": "" if f_rt_store == "未指定" else f_rt_store,
+                "return_staff": "",
                 "customer_id_number": f_cid.strip().upper(), "customer_name": f_name.strip(),
                 "phone": protect_phone_for_sheet(f_phone),
                 "rent_city": "" if f_city == "未指定" else f_city, "rent_district": "" if f_dist == "未指定" else f_dist,
