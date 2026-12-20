@@ -382,4 +382,35 @@ else:
                     e_plate = st.selectbox("車號", plate_options, index=plate_options.index(b["vehicle_plate"]) if b["vehicle_plate"] in plate_options else 0, key=f"ep_{b['id']}")
                     e_status = st.selectbox("狀態", STATUS_OPTIONS, index=STATUS_OPTIONS.index(b["status"]) if b["status"] in STATUS_OPTIONS else 0, key=f"es_{b['id']}")
                     e_start_date = st.date_input("取車日期", value=s_dt_obj.date(), key=f"esd_{b['id']}")
-                    e_start_time = st.time_input("取車時間", value=s_dt_obj.time(),
+                    e_start_time = st.time_input("取車時間", value=s_dt_obj.time(), key=f"est_{b['id']}")
+                with ec2:
+                    e_loc = st.text_input("地點代碼/短標籤", value=b["location_code"] or "", key=f"el_{b['id']}")
+                    e_name = st.text_input("客戶姓名", value=b["customer_name"] or "", key=f"en_{b['id']}")
+                    e_end_date = st.date_input("還車日期", value=e_dt_obj.date(), key=f"eed_{b['id']}")
+                    e_end_time = st.time_input("還車時間", value=e_dt_obj.time(), key=f"eet_{b['id']}")
+
+                e_phone = st.text_input("聯絡電話", value=b["phone"] or "", key=f"eph_{b['id']}")
+                e_notes = st.text_area("備註", value=b["notes"] or "", key=f"eno_{b['id']}")
+
+                btn_col1, btn_col2 = st.columns([1, 1])
+                with btn_col1:
+                    save_clicked = st.form_submit_button("💾 儲存修改", use_container_width=True)
+                with btn_col2:
+                    del_clicked = st.form_submit_button("🗑️ 刪除此筆訂單", use_container_width=True)
+
+                if save_clicked:
+                    new_start = f"{e_start_date.isoformat()} {e_start_time.strftime('%H:%M')}"
+                    new_end = f"{e_end_date.isoformat()} {e_end_time.strftime('%H:%M')}"
+                    if new_end <= new_start:
+                        st.error("還車時間必須晚於取車時間！")
+                    else:
+                        ok, msg = update_booking(b["id"], e_plate, new_start, new_end, e_status, e_name, e_phone, e_loc, e_notes)
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                if del_clicked:
+                    delete_booking(b["id"])
+                    st.success("已刪除！")
+                    st.rerun()
