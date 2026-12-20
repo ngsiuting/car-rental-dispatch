@@ -1,0 +1,8 @@
+car-rental-dispatch/
+├── app.py                # Python Flask 主程式與 API
+├── requirements.txt      # 套件清單
+├── .gitignore            # 排除不需要上傳到 GitHub 的檔案
+├── database.db           # SQLite 資料庫（啟動後自動建立）
+├── templates/
+│   └── index.html        # 整月矩陣式排車單前端畫面
+└── README.md             # 專案說明文件
