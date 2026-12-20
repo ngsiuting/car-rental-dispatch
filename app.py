@@ -438,4 +438,51 @@ with tab_schedule:
                     f'</a>'
                 )
 
-            html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg
+            html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg_cells_html}{bars_html}</td>'
+            html += "</tr>"
+
+    html += "</tbody></table></div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+    # ---------- 點擊長條後顯示該筆訂單詳情 ----------
+    selected_id_str = st.query_params.get("booking_id")
+    if selected_id_str:
+        try:
+            selected_b = get_booking_by_id(int(selected_id_str))
+        except ValueError:
+            selected_b = None
+
+        if selected_b:
+            st.divider()
+            h_col1, h_col2 = st.columns([4, 1])
+            with h_col1:
+                st.subheader(
+                    f"🔎 已選取訂單：【{selected_b['status']}】{selected_b['vehicle_plate']} ｜ {selected_b['start_datetime']} ~ {selected_b['end_datetime']}"
+                )
+            with h_col2:
+                if st.button("✖️ 關閉詳情", use_container_width=True):
+                    del st.query_params["booking_id"]
+                    st.rerun()
+
+            render_booking_editor(selected_b, all_vehicles, key_prefix="clicked")
+
+with tab_list:
+    st.subheader(f"📋 區間訂單明細（{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}）")
+
+    window_bookings = []
+    for b in bookings:
+        s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
+        e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
+        if (e_dt > window_start_dt and s_dt < window_end_dt) and (
+            selected_model == "全部車款" or any(v["plate"] == b["vehicle_plate"] for v in vehicles)
+        ):
+            window_bookings.append(b)
+
+    if not window_bookings:
+        st.info("這個 30 天區間內目前還沒有排車紀錄，可以點右上角的「➕ 新增排車」加入第一筆！")
+    else:
+        for b in window_bookings:
+            with st.expander(
+                f"【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['location_code'] or '無標籤'}"
+            ):
+                render_booking_editor(b, all_vehicles, key_prefix="tab")
