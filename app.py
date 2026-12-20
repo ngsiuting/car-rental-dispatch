@@ -35,6 +35,28 @@ def format_company_option(name):
     tax_id = COMPANY_MAP.get(name, "")
     return f"{name}（{tax_id}）" if tax_id else name
 
+# -------------------- 電話格式防呆（防止 Google 試算表吃掉開頭的 0） --------------------
+def fix_phone(val):
+    s = str(val).strip()
+    if s.startswith("'"):
+        s = s[1:]
+    if s.isdigit() and len(s) == 9 and s.startswith("9"):
+        return "0" + s
+    return s
+
+def protect_phone_for_sheet(val):
+    s = str(val).strip()
+    if not s:
+        return ""
+    return s if s.startswith("'") else "'" + s
+
+def format_customer_option(c):
+    id_part = c["id_number"] or "無證號"
+    phone_part = c["phone"] or "無電話"
+    if c["phone2"]:
+        phone_part += f" / {c['phone2']}"
+    return f"{c['name']} ｜ {id_part} ｜ {phone_part}"
+
 # -------------------- 台灣縣市與鄉鎮市區連動資料 --------------------
 TAIWAN_DISTRICTS = {
     "未指定": ["未指定"],
@@ -157,8 +179,8 @@ def get_customers():
             "city": str(r.get("city", "")).strip(),
             "district": str(r.get("district", "")).strip(),
             "address": str(r.get("address", "")).strip(),
-            "phone": str(r.get("phone", "")).strip(),
-            "phone2": str(r.get("phone2", "")).strip(),
+            "phone": fix_phone(r.get("phone", "")),
+            "phone2": fix_phone(r.get("phone2", "")),
             "fax": str(r.get("fax", "")).strip(),
             "email": str(r.get("email", "")).strip(),
             "notes": str(r.get("notes", "")).strip(),
@@ -275,7 +297,7 @@ def delete_booking(booking_id):
 
 init_db()
 
-# -------------------- 彈出視窗：新增排車（連動客戶管理） --------------------
+# -------------------- 彈出視窗：新增排車（連動客戶管理，支援姓名/證號/電話搜尋） --------------------
 @st.dialog("➕ 新增排車 / 預約")
 def open_add_booking_dialog(active_vehicles, all_customers, default_start_date):
     if not active_vehicles:
@@ -294,16 +316,16 @@ def open_add_booking_dialog(active_vehicles, all_customers, default_start_date):
         f_end_date = st.date_input("還車日期", value=default_start_date, key="add_b_edate")
         f_end_time = st.time_input("還車時間", value=time(18, 0), key="add_b_etime")
 
-    # 連動客戶管理下拉選單
+    # 連動客戶管理下拉選單（支援姓名 / 身分證 / 電話 直接打字搜尋）
     customer_options = ["— 手動輸入新客戶 —"]
     customer_lookup = {}
     for c in all_customers:
-        label = f"{c['name']}（{c['phone'] or c['id_number'] or '無電話'}）"
+        label = format_customer_option(c)
         customer_options.append(label)
         customer_lookup[label] = c
 
     selected_cust_label = st.selectbox(
-        "選擇既有客戶（選取後自動帶入姓名與電話）",
+        "選擇既有客戶（可直接打字輸入姓名 / 身分證 / 電話搜尋）",
         customer_options,
         key="add_b_cust_select",
     )
@@ -419,8 +441,8 @@ def open_add_customer_dialog():
                 "city": "" if c_city == "未指定" else c_city,
                 "district": "" if c_dist == "未指定" else c_dist,
                 "address": c_addr.strip(),
-                "phone": c_phone.strip(),
-                "phone2": c_phone2.strip(),
+                "phone": protect_phone_for_sheet(c_phone),
+                "phone2": protect_phone_for_sheet(c_phone2),
                 "fax": c_fax.strip(),
                 "email": c_email.strip(),
                 "notes": c_notes.strip(),
@@ -454,26 +476,26 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# -------------------- 單筆訂單編輯 / 刪除元件（已連動客戶管理） --------------------
+# -------------------- 單筆訂單編輯 / 刪除元件（已連動客戶管理，支援姓名/證號/電話搜尋） --------------------
 def render_booking_editor(b, active_vehicles, all_customers, key_prefix="edit"):
     plate_options = [v["plate"] for v in active_vehicles]
     if b["vehicle_plate"] not in plate_options:
         plate_options.append(b["vehicle_plate"])
 
-    # 建立既有客戶下拉清單
+    # 建立既有客戶下拉清單（支援姓名 / 身分證 / 電話 直接打字搜尋）
     customer_options = ["— 維持目前 / 手動輸入 —"]
     customer_lookup = {}
     default_cust_idx = 0
     for idx, c in enumerate(all_customers, start=1):
-        label = f"{c['name']}（{c['phone'] or c['id_number'] or '無電話'}）"
+        label = format_customer_option(c)
         customer_options.append(label)
         customer_lookup[label] = c
-        if b["customer_name"] and c["name"] == b["customer_name"] and (not b["phone"] or c["phone"] == b["phone"]):
+        if b["customer_name"] and c["name"] == b["customer_name"] and (not b["phone"] or c["phone"] == fix_phone(b["phone"])):
             default_cust_idx = idx
 
     with st.container(border=True):
         selected_cust_label = st.selectbox(
-            "選擇既有客戶（選取後自動帶入姓名與電話）",
+            "選擇既有客戶（可直接打字輸入姓名 / 身分證 / 電話搜尋）",
             customer_options,
             index=default_cust_idx,
             key=f"{key_prefix}_cust_sel_{b['id']}",
@@ -485,7 +507,7 @@ def render_booking_editor(b, active_vehicles, all_customers, key_prefix="edit"):
             default_phone = picked["phone"]
         else:
             default_name = b["customer_name"] or ""
-            default_phone = b["phone"] or ""
+            default_phone = fix_phone(b["phone"] or "")
 
         ec1, ec2 = st.columns(2)
         s_dt_obj = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
@@ -653,8 +675,8 @@ def render_customer_editor(c, key_prefix="cedit"):
                 "city": "" if e_city == "未指定" else e_city,
                 "district": "" if e_dist == "未指定" else e_dist,
                 "address": e_addr.strip(),
-                "phone": e_phone.strip(),
-                "phone2": e_phone2.strip(),
+                "phone": protect_phone_for_sheet(e_phone),
+                "phone2": protect_phone_for_sheet(e_phone2),
                 "fax": e_fax.strip(),
                 "email": e_email.strip(),
                 "notes": e_notes.strip(),
