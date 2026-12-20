@@ -84,11 +84,15 @@ def fix_phone(val):
         return "0" + s
     return s
 
-def protect_phone_for_sheet(val):
-    s = str(val).strip()
+def protect_text_for_sheet(val):
+    """在文字開頭補上單引號，防止 Google 試算表自動轉型或亂改日期格式"""
+    s = str(val or "").strip()
     if not s:
         return ""
     return s if s.startswith("'") else "'" + s
+
+def protect_phone_for_sheet(val):
+    return protect_text_for_sheet(val)
 
 def to_bool(val):
     return str(val).strip().upper() in ("TRUE", "1", "YES", "Y", "是", "已領", "已還")
@@ -109,6 +113,8 @@ def format_customer_option(c):
 
 def parse_dt_safe(s):
     s = str(s).strip()
+    if s.startswith("'"):
+        s = s[1:]
     if not s:
         return None
     for fmt in ("%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
@@ -225,7 +231,6 @@ def delete_staff_from_sheet(username):
 if "current_user" not in st.session_state:
     st.session_state["current_user"] = None
 
-# 從網址參數自動恢復登入狀態（避免點擊排車單 <a> 連結重新載入時被登出）
 if not st.session_state["current_user"] and "user" in st.query_params:
     saved_u = str(st.query_params.get("user", "")).strip()
     if saved_u:
@@ -368,8 +373,8 @@ def get_bookings():
     for r in rows:
         bid = str(r.get("booking_id", "")).strip()
         plate = str(r.get("vehicle_plate", "")).strip()
-        s_dt = str(r.get("start_datetime", "")).strip()
-        e_dt = str(r.get("end_datetime", "")).strip()
+        s_dt = str(r.get("start_datetime", "")).strip().lstrip("'")
+        e_dt = str(r.get("end_datetime", "")).strip().lstrip("'")
         if not bid or not plate or not parse_dt_safe(s_dt) or not parse_dt_safe(e_dt):
             continue
         picked = to_bool(r.get("picked_up", ""))
@@ -384,12 +389,12 @@ def get_bookings():
             "accessories": str(r.get("accessories", "")).strip(),
             "status": status,
             "picked_up": picked,
-            "pickup_datetime": str(r.get("pickup_datetime", "")).strip()[:16],
+            "pickup_datetime": str(r.get("pickup_datetime", "")).strip().lstrip("'")[:16],
             "pickup_mileage": str(r.get("pickup_mileage", "")).strip(),
             "pickup_store": str(r.get("pickup_store", "")).strip(),
             "pickup_staff": str(r.get("pickup_staff", "")).strip(),
             "returned": ret,
-            "return_datetime": str(r.get("return_datetime", "")).strip()[:16],
+            "return_datetime": str(r.get("return_datetime", "")).strip().lstrip("'")[:16],
             "return_mileage": str(r.get("return_mileage", "")).strip(),
             "return_store": str(r.get("return_store", "")).strip(),
             "return_staff": str(r.get("return_staff", "")).strip(),
@@ -766,7 +771,9 @@ def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, defaul
             bal_val = to_float(f_rent) - to_float(f_dep)
             new_b = {
                 "booking_id": generate_booking_id(), "vehicle_plate": f_plate,
-                "start_datetime": s_str, "end_datetime": e_str, "accessories": f_acc.strip(),
+                "start_datetime": protect_text_for_sheet(s_str),
+                "end_datetime": protect_text_for_sheet(e_str),
+                "accessories": f_acc.strip(),
                 "status": "維修中" if is_maint else "已預約",
                 "picked_up": "FALSE", "pickup_datetime": "", "pickup_mileage": "", "pickup_store": "", "pickup_staff": "",
                 "returned": "FALSE", "return_datetime": "", "return_mileage": "", "return_store": "", "return_staff": "",
@@ -1045,12 +1052,16 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
                 st.error("更新失敗：該時段與其他未結案訂單撞期！")
             else:
                 updated_b = {
-                    "booking_id": bid, "vehicle_plate": e_plate, "start_datetime": s_str, "end_datetime": e_str,
+                    "booking_id": bid, "vehicle_plate": e_plate,
+                    "start_datetime": protect_text_for_sheet(s_str),
+                    "end_datetime": protect_text_for_sheet(e_str),
                     "accessories": e_acc.strip(), "status": new_status,
-                    "picked_up": "TRUE" if e_picked else "FALSE", "pickup_datetime": e_pk_dt.strip(),
+                    "picked_up": "TRUE" if e_picked else "FALSE",
+                    "pickup_datetime": protect_text_for_sheet(e_pk_dt),
                     "pickup_mileage": e_pk_mil.strip(), "pickup_store": "" if e_pk_store == "未指定" else e_pk_store,
                     "pickup_staff": e_pk_staff.strip(),
-                    "returned": "TRUE" if e_ret else "FALSE", "return_datetime": e_rt_dt.strip(),
+                    "returned": "TRUE" if e_ret else "FALSE",
+                    "return_datetime": protect_text_for_sheet(e_rt_dt),
                     "return_mileage": e_rt_mil.strip(), "return_store": "" if e_rt_store == "未指定" else e_rt_store,
                     "return_staff": e_rt_staff.strip(),
                     "customer_id_number": e_cid.strip().upper(), "customer_name": e_name.strip(),
@@ -1219,7 +1230,6 @@ with st.sidebar:
     if is_admin:
         menu_options.append("🔐 員工管理")
 
-    # 若網址帶有 plate 或 booking_id，預設停留在「📅 30天排車單」
     default_menu_idx = 1 if ("plate" in st.query_params or "booking_id" in st.query_params) else 0
     selected_menu = st.radio("功能選單", menu_options, index=default_menu_idx, label_visibility="collapsed")
     st.divider()
@@ -1331,8 +1341,11 @@ if selected_menu == "🏠 今日待辦首頁":
             new_notes = raw_notes.replace(tag, "").strip()
 
         updated_b = dict(b)
-        updated_b["start_datetime"] = b["start_datetime"]
-        updated_b["end_datetime"] = b["end_datetime"]
+        # 加上單引號純文字保護，防止 Google 試算表在寫回時自動轉換或覆蓋日期
+        updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
+        updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
+        updated_b["pickup_datetime"] = protect_text_for_sheet(b["pickup_datetime"])
+        updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
         updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
         updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
         updated_b["phone"] = protect_phone_for_sheet(b["phone"])
