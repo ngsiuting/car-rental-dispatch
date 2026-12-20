@@ -499,7 +499,7 @@ def render_ticket_card(row, sheet, section_prefix, all_customers, staff_opts):
     if raw_due:
         try:
             due_date_val = datetime.strptime(raw_due, "%Y-%m-%d").date()
-            days_left = (due_date_val - date.today()).days
+            days_left = (due_date_val - (datetime.utcnow() + timedelta(hours=8)).date()).days
             if days_left < 0:
                 due_badge = f"🔴 {raw_due}（已逾期 {-days_left} 天！）"
             elif days_left <= 14:
@@ -1184,7 +1184,8 @@ bookings = get_bookings()
 all_staff = get_staff()
 active_staff_names = [s["name"] for s in all_staff if s["active"]]
 TICKET_STAFF_LIST = active_staff_names if active_staff_names else TICKET_STAFF_LIST
-today = date.today()
+# 強制使用台灣時間 (UTC+8)，避免 Streamlit Cloud 伺服器時區差 8 小時
+today = (datetime.utcnow() + timedelta(hours=8)).date()
 
 # -------------------- 左側邊欄選單 --------------------
 with st.sidebar:
@@ -1307,7 +1308,7 @@ if selected_menu == "🏠 今日待辦首頁":
 
     st.divider()
 
-    # 整理狀態寫回 Google 試算表（使用 notes 欄位加註【已整理】）
+    # 整理狀態寫回 Google 試算表（保留原本的預約時間與格式，避免試算表自動轉型跑掉）
     def _toggle_prepared(b, checked):
         raw_notes = str(b.get("notes", "") or "")
         tag = "【已整理】"
@@ -1317,6 +1318,8 @@ if selected_menu == "🏠 今日待辦首頁":
             new_notes = raw_notes.replace(tag, "").strip()
 
         updated_b = dict(b)
+        updated_b["start_datetime"] = b["start_datetime"]
+        updated_b["end_datetime"] = b["end_datetime"]
         updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
         updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
         updated_b["phone"] = protect_phone_for_sheet(b["phone"])
