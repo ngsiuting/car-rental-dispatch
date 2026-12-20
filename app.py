@@ -1,5 +1,4 @@
 import streamlit as st
-import sqlite3
 import requests
 from datetime import datetime, date, time, timedelta
 
@@ -7,18 +6,18 @@ st.set_page_config(page_title="租車排車單系統", layout="wide")
 
 # -------------------- Google Sheets API 設定 --------------------
 GAS_URL = "https://script.google.com/macros/s/AKfycbyKTgLqL-0c2zaaRSGncwBzYttPWZRNCT4z-MAtHfwUXLazkUH3TqKvHtl1SzcFNaDeuw/exec"
-DB_PATH = "database.db"
 
-STATUS_OPTIONS = ["已預約", "出租中", "維修中"]
+# -------------------- 固定選項設定 --------------------
 STATUS_COLORS = {
     "已預約": "#3b82f6",   # 藍
     "出租中": "#10b981",   # 綠
+    "已還車": "#64748b",   # 灰
     "維修中": "#ef4444",   # 紅
 }
 VEHICLE_STATUS_OPTIONS = ["可排車", "長租中", "停用報廢"]
 SEAT_OPTIONS = ["九座", "七座", "五座", "其他"]
+STORE_OPTIONS = ["未指定", "左營", "高雄", "小港", "燕巢", "板橋", "台北車站", "桃園機場"]
 
-# -------------------- 固定公司與統一編號清單 --------------------
 COMPANY_MAP = {
     "未指定": "",
     "赫茲租賃有限公司": "23384513",
@@ -35,7 +34,7 @@ def format_company_option(name):
     tax_id = COMPANY_MAP.get(name, "")
     return f"{name}（{tax_id}）" if tax_id else name
 
-# -------------------- 電話格式防呆（防止 Google 試算表吃掉開頭的 0） --------------------
+# -------------------- 電話與數值防呆 --------------------
 def fix_phone(val):
     s = str(val).strip()
     if s.startswith("'"):
@@ -50,12 +49,42 @@ def protect_phone_for_sheet(val):
         return ""
     return s if s.startswith("'") else "'" + s
 
+def to_bool(val):
+    return str(val).strip().upper() in ("TRUE", "1", "YES", "Y", "是", "已領", "已還")
+
+def to_float(val):
+    try:
+        s = str(val).replace(",", "").strip()
+        return float(s) if s else 0.0
+    except ValueError:
+        return 0.0
+
 def format_customer_option(c):
     id_part = c["id_number"] or "無證號"
     phone_part = c["phone"] or "無電話"
     if c["phone2"]:
         phone_part += f" / {c['phone2']}"
     return f"{c['name']} ｜ {id_part} ｜ {phone_part}"
+
+def parse_dt_safe(s):
+    s = str(s).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            return datetime.strptime(s[:16] if "T" not in s else s[:16], fmt)
+        except ValueError:
+            continue
+    return None
+
+def compute_booking_status(picked_up, returned, is_maintenance=False):
+    if is_maintenance:
+        return "維修中"
+    if returned:
+        return "已還車"
+    if picked_up:
+        return "出租中"
+    return "已預約"
 
 # -------------------- 台灣縣市與鄉鎮市區連動資料 --------------------
 TAIWAN_DISTRICTS = {
@@ -86,7 +115,7 @@ TAIWAN_DISTRICTS = {
 CITY_LIST = list(TAIWAN_DISTRICTS.keys())
 
 # -------------------- Google Sheets 通用讀寫函式 --------------------
-def fetch_sheet_data(sheet_name="vehicles"):
+def fetch_sheet_data(sheet_name):
     try:
         resp = requests.get(GAS_URL, params={"sheet": sheet_name}, timeout=15)
         if resp.status_code == 200:
@@ -111,7 +140,7 @@ def post_sheet_action(payload):
     except Exception as e:
         return False, f"連線錯誤：{e}"
 
-# -------------------- Google Sheets 車輛讀寫 --------------------
+# -------------------- Google Sheets：vehicles --------------------
 @st.cache_data(ttl=30)
 def get_vehicles():
     rows = fetch_sheet_data("vehicles")
@@ -163,7 +192,7 @@ def delete_vehicle_from_sheet(plate):
         get_vehicles.clear()
     return ok, msg
 
-# -------------------- Google Sheets 客戶讀寫 --------------------
+# -------------------- Google Sheets：customers --------------------
 @st.cache_data(ttl=30)
 def get_customers():
     rows = fetch_sheet_data("customers")
@@ -211,147 +240,222 @@ def delete_customer_from_sheet(id_number):
         get_customers.clear()
     return ok, msg
 
-# -------------------- SQLite 訂單資料庫 --------------------
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS bookings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            vehicle_plate TEXT NOT NULL,
-            start_datetime TEXT NOT NULL,
-            end_datetime TEXT NOT NULL,
-            status TEXT NOT NULL,
-            customer_name TEXT,
-            phone TEXT,
-            location_code TEXT,
-            notes TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
+# -------------------- Google Sheets：bookings --------------------
+@st.cache_data(ttl=30)
 def get_bookings():
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM bookings ORDER BY start_datetime").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    rows = fetch_sheet_data("bookings")
+    bookings = []
+    for r in rows:
+        bid = str(r.get("booking_id", "")).strip()
+        plate = str(r.get("vehicle_plate", "")).strip()
+        s_dt = str(r.get("start_datetime", "")).strip()
+        e_dt = str(r.get("end_datetime", "")).strip()
+        if not bid or not plate or not parse_dt_safe(s_dt) or not parse_dt_safe(e_dt):
+            continue
+        picked = to_bool(r.get("picked_up", ""))
+        ret = to_bool(r.get("returned", ""))
+        raw_status = str(r.get("status", "")).strip()
+        status = "維修中" if raw_status == "維修中" else compute_booking_status(picked, ret)
+        bookings.append({
+            "booking_id": bid,
+            "vehicle_plate": plate,
+            "start_datetime": s_dt[:16],
+            "end_datetime": e_dt[:16],
+            "accessories": str(r.get("accessories", "")).strip(),
+            "status": status,
+            "picked_up": picked,
+            "pickup_datetime": str(r.get("pickup_datetime", "")).strip()[:16],
+            "pickup_mileage": str(r.get("pickup_mileage", "")).strip(),
+            "pickup_store": str(r.get("pickup_store", "")).strip(),
+            "pickup_staff": str(r.get("pickup_staff", "")).strip(),
+            "returned": ret,
+            "return_datetime": str(r.get("return_datetime", "")).strip()[:16],
+            "return_mileage": str(r.get("return_mileage", "")).strip(),
+            "return_store": str(r.get("return_store", "")).strip(),
+            "return_staff": str(r.get("return_staff", "")).strip(),
+            "customer_id_number": str(r.get("customer_id_number", "")).strip(),
+            "customer_name": str(r.get("customer_name", "")).strip(),
+            "phone": fix_phone(r.get("phone", "")),
+            "rent_city": str(r.get("rent_city", "")).strip(),
+            "rent_district": str(r.get("rent_district", "")).strip(),
+            "location_code": str(r.get("location_code", "")).strip(),
+            "total_rent": str(r.get("total_rent", "")).strip(),
+            "deposit": str(r.get("deposit", "")).strip(),
+            "balance": str(r.get("balance", "")).strip(),
+            "accessory_value": str(r.get("accessory_value", "")).strip(),
+            "overtime_fee": str(r.get("overtime_fee", "")).strip(),
+            "fuel_fee": str(r.get("fuel_fee", "")).strip(),
+            "repair_fee": str(r.get("repair_fee", "")).strip(),
+            "loss_of_use_fee": str(r.get("loss_of_use_fee", "")).strip(),
+            "depreciation_fee": str(r.get("depreciation_fee", "")).strip(),
+            "tax_fee": str(r.get("tax_fee", "")).strip(),
+            "accessory_damage_fee": str(r.get("accessory_damage_fee", "")).strip(),
+            "notes": str(r.get("notes", "")).strip(),
+        })
+    bookings.sort(key=lambda x: x["start_datetime"])
+    return bookings
 
-def get_booking_by_id(booking_id):
-    conn = get_db()
-    row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+def has_conflict(bookings, plate, start_dt_str, end_dt_str, exclude_id=None):
+    ns = parse_dt_safe(start_dt_str)
+    ne = parse_dt_safe(end_dt_str)
+    if not ns or not ne:
+        return False
+    for b in bookings:
+        if exclude_id and b["booking_id"] == exclude_id:
+            continue
+        if b["vehicle_plate"] != plate:
+            continue
+        if b["status"] == "已還車":
+            continue
+        bs = parse_dt_safe(b["start_datetime"])
+        be = parse_dt_safe(b["end_datetime"])
+        if bs and be and not (ne <= bs or ns >= be):
+            return True
+    return False
 
-def add_booking(plate, start_dt, end_dt, status, name, phone, loc, notes):
-    conn = get_db()
-    conflict = conn.execute("""
-        SELECT * FROM bookings
-        WHERE vehicle_plate = ?
-          AND NOT (end_datetime <= ? OR start_datetime >= ?)
-    """, (plate, start_dt, end_dt)).fetchone()
-    if conflict:
-        conn.close()
-        return False, "該時段已有排車紀錄，請確認是否撞期！"
+def add_booking_to_sheet(data_dict):
+    ok, msg = post_sheet_action({"action": "add", "sheet": "bookings", "data": data_dict})
+    if ok:
+        get_bookings.clear()
+    return ok, msg
 
-    conn.execute("""
-        INSERT INTO bookings (vehicle_plate, start_datetime, end_datetime, status, customer_name, phone, location_code, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (plate, start_dt, end_dt, status, name, phone, loc, notes))
-    conn.commit()
-    conn.close()
-    return True, "新增成功！"
+def update_booking_in_sheet(booking_id, data_dict):
+    ok, msg = post_sheet_action({
+        "action": "update", "sheet": "bookings",
+        "key_field": "booking_id", "key_value": booking_id, "data": data_dict,
+    })
+    if ok:
+        get_bookings.clear()
+    return ok, msg
 
-def update_booking(booking_id, plate, start_dt, end_dt, status, name, phone, loc, notes):
-    conn = get_db()
-    conflict = conn.execute("""
-        SELECT * FROM bookings
-        WHERE vehicle_plate = ?
-          AND id != ?
-          AND NOT (end_datetime <= ? OR start_datetime >= ?)
-    """, (plate, booking_id, start_dt, end_dt)).fetchone()
-    if conflict:
-        conn.close()
-        return False, "更新失敗：該時段與其他訂單撞期！"
+def delete_booking_from_sheet(booking_id):
+    ok, msg = post_sheet_action({
+        "action": "delete", "sheet": "bookings",
+        "key_field": "booking_id", "key_value": booking_id,
+    })
+    if ok:
+        get_bookings.clear()
+    return ok, msg
 
-    conn.execute("""
-        UPDATE bookings
-        SET vehicle_plate = ?, start_datetime = ?, end_datetime = ?, status = ?,
-            customer_name = ?, phone = ?, location_code = ?, notes = ?
-        WHERE id = ?
-    """, (plate, start_dt, end_dt, status, name, phone, loc, notes, booking_id))
-    conn.commit()
-    conn.close()
-    return True, "已更新訂單！"
+def generate_booking_id():
+    return f"B{datetime.now().strftime('%Y%m%d%H%M%S')}"
 
-def delete_booking(booking_id):
-    conn = get_db()
-    conn.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
-    conn.commit()
-    conn.close()
-
-init_db()
-
-# -------------------- 彈出視窗：新增排車（連動客戶管理，支援姓名/證號/電話搜尋） --------------------
-@st.dialog("➕ 新增排車 / 預約")
-def open_add_booking_dialog(active_vehicles, all_customers, default_start_date):
+# -------------------- 彈出視窗：新增排車 / 預約 --------------------
+@st.dialog("➕ 新增訂單 / 預約")
+def open_add_booking_dialog(active_vehicles, all_customers, all_bookings, default_start_date):
     if not active_vehicles:
         st.warning("目前沒有「可排車」的車輛，請先到「🚘 車輛管理」分頁新增車輛！")
         return
 
-    plate_options = [v["plate"] for v in active_vehicles]
-    f_plate = st.selectbox("選擇車號", plate_options, key="add_b_plate")
-    f_status = st.selectbox("狀態", STATUS_OPTIONS, key="add_b_status")
-
+    st.markdown("##### 1. 車輛與預約明細")
     c1, c2 = st.columns(2)
     with c1:
-        f_start_date = st.date_input("取車日期", value=default_start_date, key="add_b_sdate")
-        f_start_time = st.time_input("取車時間", value=time(9, 0), key="add_b_stime")
+        f_plate = st.selectbox("選擇車號 *", [v["plate"] for v in active_vehicles], key="nb_plate")
+        f_start_date = st.date_input("預約取車日期", value=default_start_date, key="nb_sd")
+        f_start_time = st.time_input("預約取車時間", value=time(9, 0), key="nb_st")
     with c2:
-        f_end_date = st.date_input("還車日期", value=default_start_date, key="add_b_edate")
-        f_end_time = st.time_input("還車時間", value=time(18, 0), key="add_b_etime")
+        is_maint = st.checkbox("設為維修單（紅色）", value=False, key="nb_maint")
+        f_end_date = st.date_input("預約還車日期", value=default_start_date, key="nb_ed")
+        f_end_time = st.time_input("預約還車時間", value=time(18, 0), key="nb_et")
 
-    # 連動客戶管理下拉選單（支援姓名 / 身分證 / 電話 直接打字搜尋）
+    f_acc = st.text_input("其他配件", key="nb_acc")
+
+    st.markdown("##### 2. 租用人資訊")
     customer_options = ["— 手動輸入新客戶 —"]
     customer_lookup = {}
     for c in all_customers:
-        label = format_customer_option(c)
-        customer_options.append(label)
-        customer_lookup[label] = c
+        lbl = format_customer_option(c)
+        customer_options.append(lbl)
+        customer_lookup[lbl] = c
 
-    selected_cust_label = st.selectbox(
+    sel_cust = st.selectbox(
         "選擇既有客戶（可直接打字輸入姓名 / 身分證 / 電話搜尋）",
-        customer_options,
-        key="add_b_cust_select",
+        customer_options, key="nb_cust_sel",
     )
-
-    if selected_cust_label != "— 手動輸入新客戶 —":
-        picked = customer_lookup[selected_cust_label]
-        default_name = picked["name"]
-        default_phone = picked["phone"]
+    if sel_cust != "— 手動輸入新客戶 —":
+        p = customer_lookup[sel_cust]
+        d_id, d_name, d_phone = p["id_number"], p["name"], p["phone"]
+        d_city = p["city"] if p["city"] in CITY_LIST else "未指定"
+        d_dist = p["district"]
     else:
-        default_name = ""
-        default_phone = ""
+        d_id, d_name, d_phone, d_city, d_dist = "", "", "", "未指定", "未指定"
 
-    f_loc = st.text_input("地點代碼/短標籤（如 K港、T港、KLOOK、長租）", key="add_b_loc")
-    f_name = st.text_input("客戶姓名", value=default_name, key=f"add_b_name_{selected_cust_label}")
-    f_phone = st.text_input("聯絡電話", value=default_phone, key=f"add_b_phone_{selected_cust_label}")
-    f_notes = st.text_area("備註", key="add_b_notes")
+    u1, u2 = st.columns(2)
+    with u1:
+        f_name = st.text_input("租用者姓名", value=d_name, key=f"nb_nm_{sel_cust}")
+        f_cid = st.text_input("身分證字號", value=d_id, key=f"nb_cid_{sel_cust}")
+    with u2:
+        f_phone = st.text_input("聯絡電話", value=d_phone, key=f"nb_ph_{sel_cust}")
+        f_loc_code = st.text_input("排車表短標籤（如 KLOOK、左營）", key="nb_loc_code")
 
-    if st.button("儲存排車單", use_container_width=True, type="primary", key="add_b_submit"):
-        start_dt_str = f"{f_start_date.isoformat()} {f_start_time.strftime('%H:%M')}"
-        end_dt_str = f"{f_end_date.isoformat()} {f_end_time.strftime('%H:%M')}"
-        if end_dt_str <= start_dt_str:
+    l1, l2 = st.columns(2)
+    with l1:
+        f_city = st.selectbox("租用地點（縣市）", CITY_LIST, index=CITY_LIST.index(d_city), key=f"nb_ct_{sel_cust}")
+    with l2:
+        dists = TAIWAN_DISTRICTS.get(f_city, ["未指定"])
+        di = dists.index(d_dist) if d_dist in dists else 0
+        f_dist = st.selectbox("租用地點（鄉鎮區）", dists, index=di, key=f"nb_ds_{sel_cust}_{f_city}")
+
+    st.markdown("##### 3. 金額與備註")
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        f_rent = st.text_input("租金總額", value="0", key="nb_rent")
+    with m2:
+        f_dep = st.text_input("訂金", value="0", key="nb_dep")
+    with m3:
+        bal_val = max(to_float(f_rent) - to_float(f_dep), 0.0)
+        st.text_input("餘款（自動計算）", value=str(int(bal_val)) if bal_val.is_integer() else str(bal_val), disabled=True, key="nb_bal_disp")
+
+    f_notes = st.text_area("備註", key="nb_notes")
+
+    if st.button("💾 建立預約訂單（寫入 Google 試算表）", use_container_width=True, type="primary", key="nb_submit"):
+        s_str = f"{f_start_date.isoformat()} {f_start_time.strftime('%H:%M')}"
+        e_str = f"{f_end_date.isoformat()} {f_end_time.strftime('%H:%M')}"
+        if e_str <= s_str:
             st.error("還車時間必須晚於取車時間！")
+        elif has_conflict(all_bookings, f_plate, s_str, e_str):
+            st.error("該時段已有其他未結案訂單，請確認是否撞期！")
         else:
-            ok, msg = add_booking(f_plate, start_dt_str, end_dt_str, f_status, f_name, f_phone, f_loc, f_notes)
+            bal_val = to_float(f_rent) - to_float(f_dep)
+            new_b = {
+                "booking_id": generate_booking_id(),
+                "vehicle_plate": f_plate,
+                "start_datetime": s_str,
+                "end_datetime": e_str,
+                "accessories": f_acc.strip(),
+                "status": "維修中" if is_maint else "已預約",
+                "picked_up": "FALSE",
+                "pickup_datetime": "",
+                "pickup_mileage": "",
+                "pickup_store": "",
+                "pickup_staff": "",
+                "returned": "FALSE",
+                "return_datetime": "",
+                "return_mileage": "",
+                "return_store": "",
+                "return_staff": "",
+                "customer_id_number": f_cid.strip().upper(),
+                "customer_name": f_name.strip(),
+                "phone": protect_phone_for_sheet(f_phone),
+                "rent_city": "" if f_city == "未指定" else f_city,
+                "rent_district": "" if f_dist == "未指定" else f_dist,
+                "location_code": f_loc_code.strip(),
+                "total_rent": f_rent.strip(),
+                "deposit": f_dep.strip(),
+                "balance": str(int(bal_val)) if bal_val.is_integer() else str(bal_val),
+                "accessory_value": "",
+                "overtime_fee": "",
+                "fuel_fee": "",
+                "repair_fee": "",
+                "loss_of_use_fee": "",
+                "depreciation_fee": "",
+                "tax_fee": "",
+                "accessory_damage_fee": "",
+                "notes": f_notes.strip(),
+            }
+            ok, msg = add_booking_to_sheet(new_b)
             if ok:
-                st.success(msg)
+                st.success("已建立預約訂單！")
                 st.rerun()
             else:
                 st.error(msg)
@@ -406,7 +510,7 @@ def open_add_vehicle_dialog():
                 else:
                     st.error(msg)
 
-# -------------------- 彈出視窗：新增客戶（縣市/鄉鎮區即時連動） --------------------
+# -------------------- 彈出視窗：新增客戶 --------------------
 @st.dialog("👥 新增客戶至 Google 試算表")
 def open_add_customer_dialog():
     c_id = st.text_input("身分證字號 *", key="add_c_id")
@@ -454,7 +558,7 @@ def open_add_customer_dialog():
             else:
                 st.error(msg)
 
-# -------------------- 唯讀顯示單台車輛訊息（不可更改） --------------------
+# -------------------- 唯讀顯示單台車輛訊息 --------------------
 def render_vehicle_readonly(v):
     company_display = f"{v['company']}（{v['tax_id']}）" if v["company"] else (v["tax_id"] or "-")
     with st.container(border=True):
@@ -476,93 +580,219 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# -------------------- 單筆訂單編輯 / 刪除元件（已連動客戶管理，支援姓名/證號/電話搜尋） --------------------
-def render_booking_editor(b, active_vehicles, all_customers, key_prefix="edit"):
+# -------------------- 完整訂單編輯 / 領車 / 還車元件 --------------------
+def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_prefix="edit"):
+    bid = b["booking_id"]
     plate_options = [v["plate"] for v in active_vehicles]
     if b["vehicle_plate"] not in plate_options:
         plate_options.append(b["vehicle_plate"])
 
-    # 建立既有客戶下拉清單（支援姓名 / 身分證 / 電話 直接打字搜尋）
-    customer_options = ["— 維持目前 / 手動輸入 —"]
-    customer_lookup = {}
-    default_cust_idx = 0
-    for idx, c in enumerate(all_customers, start=1):
-        label = format_customer_option(c)
-        customer_options.append(label)
-        customer_lookup[label] = c
-        if b["customer_name"] and c["name"] == b["customer_name"] and (not b["phone"] or c["phone"] == fix_phone(b["phone"])):
-            default_cust_idx = idx
+    s_dt_obj = parse_dt_safe(b["start_datetime"]) or datetime.now()
+    e_dt_obj = parse_dt_safe(b["end_datetime"]) or datetime.now()
 
     with st.container(border=True):
-        selected_cust_label = st.selectbox(
-            "選擇既有客戶（可直接打字輸入姓名 / 身分證 / 電話搜尋）",
-            customer_options,
-            index=default_cust_idx,
-            key=f"{key_prefix}_cust_sel_{b['id']}",
-        )
+        # 區塊 1：車輛/產品明細
+        st.markdown("#### 🚗 車輛 / 產品明細")
+        v1, v2, v3 = st.columns([1.2, 1.8, 1])
+        with v1:
+            e_plate = st.selectbox("車號", plate_options, index=plate_options.index(b["vehicle_plate"]), key=f"{key_prefix}_pl_{bid}")
+        with v2:
+            e_acc = st.text_input("其他配件", value=b["accessories"], key=f"{key_prefix}_acc_{bid}")
+        with v3:
+            e_maint = st.checkbox("維修單（紅色）", value=(b["status"] == "維修中"), key=f"{key_prefix}_mt_{bid}")
 
-        if selected_cust_label != "— 維持目前 / 手動輸入 —":
-            picked = customer_lookup[selected_cust_label]
-            default_name = picked["name"]
-            default_phone = picked["phone"]
-        else:
-            default_name = b["customer_name"] or ""
-            default_phone = fix_phone(b["phone"] or "")
+        dt1, dt2, dt3, dt4 = st.columns(4)
+        with dt1:
+            e_sd = st.date_input("預約取車日期", value=s_dt_obj.date(), key=f"{key_prefix}_sd_{bid}")
+        with dt2:
+            e_st = st.time_input("預約取車時間", value=s_dt_obj.time(), key=f"{key_prefix}_st_{bid}")
+        with dt3:
+            e_ed = st.date_input("預約還車日期", value=e_dt_obj.date(), key=f"{key_prefix}_ed_{bid}")
+        with dt4:
+            e_et = st.time_input("預約還車時間", value=e_dt_obj.time(), key=f"{key_prefix}_et_{bid}")
 
-        ec1, ec2 = st.columns(2)
-        s_dt_obj = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
-        e_dt_obj = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
+        st.divider()
 
-        with ec1:
-            e_plate = st.selectbox(
-                "車號",
-                plate_options,
-                index=plate_options.index(b["vehicle_plate"]),
-                key=f"{key_prefix}_ep_{b['id']}",
-            )
-            e_status = st.selectbox(
-                "狀態",
-                STATUS_OPTIONS,
-                index=STATUS_OPTIONS.index(b["status"]) if b["status"] in STATUS_OPTIONS else 0,
-                key=f"{key_prefix}_es_{b['id']}",
-            )
-            e_start_date = st.date_input("取車日期", value=s_dt_obj.date(), key=f"{key_prefix}_esd_{b['id']}")
-            e_start_time = st.time_input("取車時間", value=s_dt_obj.time(), key=f"{key_prefix}_est_{b['id']}")
-        with ec2:
-            e_loc = st.text_input("地點代碼/短標籤", value=b["location_code"] or "", key=f"{key_prefix}_el_{b['id']}")
-            e_name = st.text_input("客戶姓名", value=default_name, key=f"{key_prefix}_en_{b['id']}_{selected_cust_label}")
-            e_end_date = st.date_input("還車日期", value=e_dt_obj.date(), key=f"{key_prefix}_eed_{b['id']}")
-            e_end_time = st.time_input("還車時間", value=e_dt_obj.time(), key=f"{key_prefix}_eet_{b['id']}")
+        # 區塊 2：租賃資訊（領車 / 還車）
+        st.markdown("#### 📋 租賃資訊（勾選「已領」變綠色出租中；勾選「已還」變灰色已還車）")
+        r_left, r_right = st.columns(2)
+        with r_left:
+            st.markdown("**領車資訊**")
+            e_picked = st.checkbox("已領車（出租中）", value=b["picked_up"], key=f"{key_prefix}_pk_{bid}")
+            if st.button("複製預約取車日期", key=f"{key_prefix}_cppk_{bid}"):
+                st.session_state[f"{key_prefix}_pkdt_{bid}"] = f"{e_sd.isoformat()} {e_st.strftime('%H:%M')}"
+            e_pk_dt = st.text_input("領車日期時間（YYYY-MM-DD HH:MM）", value=b["pickup_datetime"], key=f"{key_prefix}_pkdt_{bid}")
+            e_pk_mil = st.text_input("領車公里數 (KM)", value=b["pickup_mileage"], key=f"{key_prefix}_pkmi_{bid}")
+            pk_st_idx = STORE_OPTIONS.index(b["pickup_store"]) if b["pickup_store"] in STORE_OPTIONS else 0
+            e_pk_store = st.selectbox("借出店", STORE_OPTIONS, index=pk_st_idx, key=f"{key_prefix}_pkst_{bid}")
+            e_pk_staff = st.text_input("交車人", value=b["pickup_staff"], key=f"{key_prefix}_pksf_{bid}")
 
-        e_phone = st.text_input("聯絡電話", value=default_phone, key=f"{key_prefix}_eph_{b['id']}_{selected_cust_label}")
-        e_notes = st.text_area("備註", value=b["notes"] or "", key=f"{key_prefix}_eno_{b['id']}")
+        with r_right:
+            st.markdown("**還車資訊**")
+            e_ret = st.checkbox("已還車（已結案）", value=b["returned"], key=f"{key_prefix}_rt_{bid}")
+            if st.button("複製預約還車日期", key=f"{key_prefix}_cprt_{bid}"):
+                st.session_state[f"{key_prefix}_rtdt_{bid}"] = f"{e_ed.isoformat()} {e_et.strftime('%H:%M')}"
+            e_rt_dt = st.text_input("還車日期時間（YYYY-MM-DD HH:MM）", value=b["return_datetime"], key=f"{key_prefix}_rtdt_{bid}")
+            e_rt_mil = st.text_input("還車公里數 (KM)", value=b["return_mileage"], key=f"{key_prefix}_rtmi_{bid}")
+            rt_st_idx = STORE_OPTIONS.index(b["return_store"]) if b["return_store"] in STORE_OPTIONS else 0
+            e_rt_store = st.selectbox("還車店", STORE_OPTIONS, index=rt_st_idx, key=f"{key_prefix}_rtst_{bid}")
+            e_rt_staff = st.text_input("點交人", value=b["return_staff"], key=f"{key_prefix}_rtsf_{bid}")
 
-        btn_col1, btn_col2 = st.columns([1, 1])
-        with btn_col1:
-            save_clicked = st.button("💾 儲存修改", use_container_width=True, key=f"{key_prefix}_save_{b['id']}")
-        with btn_col2:
-            del_clicked = st.button("🗑️ 刪除此筆訂單", use_container_width=True, key=f"{key_prefix}_del_{b['id']}")
+        st.divider()
+
+        # 區塊 3：租用人資訊 + 過去租用紀錄
+        st.markdown("#### 👤 租用人資訊與過去租用紀錄")
+        u_left, u_right = st.columns([1.2, 1.3])
+        with u_left:
+            customer_options = ["— 維持目前 / 手動輸入 —"]
+            customer_lookup = {}
+            default_cust_idx = 0
+            for idx, c in enumerate(all_customers, start=1):
+                lbl = format_customer_option(c)
+                customer_options.append(lbl)
+                customer_lookup[lbl] = c
+                if b["customer_id_number"] and c["id_number"] == b["customer_id_number"]:
+                    default_cust_idx = idx
+                elif default_cust_idx == 0 and b["customer_name"] and c["name"] == b["customer_name"]:
+                    default_cust_idx = idx
+
+            sel_cust = st.selectbox("選擇既有客戶（可搜尋姓名/證號/電話）", customer_options, index=default_cust_idx, key=f"{key_prefix}_csel_{bid}")
+            if sel_cust != "— 維持目前 / 手動輸入 —":
+                pk_c = customer_lookup[sel_cust]
+                d_name, d_cid, d_phone = pk_c["name"], pk_c["id_number"], pk_c["phone"]
+                d_city = pk_c["city"] if pk_c["city"] in CITY_LIST else (b["rent_city"] if b["rent_city"] in CITY_LIST else "未指定")
+                d_dist = pk_c["district"] or b["rent_district"]
+            else:
+                d_name, d_cid, d_phone = b["customer_name"], b["customer_id_number"], b["phone"]
+                d_city = b["rent_city"] if b["rent_city"] in CITY_LIST else "未指定"
+                d_dist = b["rent_district"]
+
+            e_name = st.text_input("租用者姓名", value=d_name, key=f"{key_prefix}_nm_{bid}_{sel_cust}")
+            e_cid = st.text_input("身分證字號", value=d_cid, key=f"{key_prefix}_cid_{bid}_{sel_cust}")
+            e_phone = st.text_input("聯絡電話", value=d_phone, key=f"{key_prefix}_ph_{bid}_{sel_cust}")
+            e_loc_code = st.text_input("排車表短標籤（如 KLOOK）", value=b["location_code"], key=f"{key_prefix}_lc_{bid}")
+            lc1, lc2 = st.columns(2)
+            with lc1:
+                e_city = st.selectbox("租用縣市", CITY_LIST, index=CITY_LIST.index(d_city), key=f"{key_prefix}_ct_{bid}_{sel_cust}")
+            with lc2:
+                dists = TAIWAN_DISTRICTS.get(e_city, ["未指定"])
+                di = dists.index(d_dist) if d_dist in dists else 0
+                e_dist = st.selectbox("租用鄉鎮區", dists, index=di, key=f"{key_prefix}_ds_{bid}_{sel_cust}_{e_city}")
+
+        with u_right:
+            st.markdown("**過去租用紀錄（顯示最近 5 筆）**")
+            history = [
+                h for h in all_bookings
+                if (e_cid and h["customer_id_number"] == e_cid) or (e_name and h["customer_name"] == e_name)
+            ]
+            history.sort(key=lambda x: x["start_datetime"], reverse=True)
+            if not history:
+                st.caption("目前尚無過去租用紀錄。")
+            else:
+                table_rows = []
+                for h in history[:5]:
+                    rent_span = f"{h['pickup_datetime'] or ''} ~ {h['return_datetime'] or ''}".strip()
+                    table_rows.append({
+                        "車號": h["vehicle_plate"],
+                        "狀態": h["status"],
+                        "預約日期": f"{h['start_datetime']} ~ {h['end_datetime']}",
+                        "借還日期": rent_span if rent_span != "~" else "-",
+                    })
+                st.dataframe(table_rows, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # 區塊 4：金額與還車費用
+        st.markdown("#### 💰 金額與還車費用")
+        m_left, m_right = st.columns(2)
+        with m_left:
+            e_rent = st.text_input("租金總額", value=b["total_rent"], key=f"{key_prefix}_rent_{bid}")
+            e_dep = st.text_input("訂金", value=b["deposit"], key=f"{key_prefix}_dep_{bid}")
+            bal_calc = to_float(e_rent) - to_float(e_dep)
+            bal_str = str(int(bal_calc)) if bal_calc.is_integer() else str(bal_calc)
+            st.text_input("餘款（自動計算：租金 - 訂金）", value=bal_str, disabled=True, key=f"{key_prefix}_bal_{bid}")
+            e_acc_val = st.text_input("配件價值", value=b["accessory_value"], key=f"{key_prefix}_av_{bid}")
+        with m_right:
+            e_ovt = st.text_input("逾時費用", value=b["overtime_fee"], key=f"{key_prefix}_ovt_{bid}")
+            e_fuel = st.text_input("油費", value=b["fuel_fee"], key=f"{key_prefix}_fl_{bid}")
+            e_rep = st.text_input("車輛維修", value=b["repair_fee"], key=f"{key_prefix}_rp_{bid}")
+            e_loss = st.text_input("營業損失", value=b["loss_of_use_fee"], key=f"{key_prefix}_ls_{bid}")
+            e_depr = st.text_input("折舊費用", value=b["depreciation_fee"], key=f"{key_prefix}_dp_{bid}")
+            e_tax = st.text_input("營業稅", value=b["tax_fee"], key=f"{key_prefix}_tx_{bid}")
+            e_admg = st.text_input("配件遺失/損壞", value=b["accessory_damage_fee"], key=f"{key_prefix}_ad_{bid}")
+
+        e_notes = st.text_area("備註", value=b["notes"], key=f"{key_prefix}_no_{bid}")
+
+        new_status = compute_booking_status(e_picked, e_ret, e_maint)
+        st.caption(f"儲存後此筆訂單狀態將顯示為：**{new_status}**")
+
+        btn1, btn2 = st.columns(2)
+        with btn1:
+            save_clicked = st.button("💾 儲存更新至 Google 試算表", use_container_width=True, type="primary", key=f"{key_prefix}_save_{bid}")
+        with btn2:
+            del_clicked = st.button("🗑️ 刪除此筆訂單", use_container_width=True, key=f"{key_prefix}_del_{bid}")
 
         if save_clicked:
-            new_start = f"{e_start_date.isoformat()} {e_start_time.strftime('%H:%M')}"
-            new_end = f"{e_end_date.isoformat()} {e_end_time.strftime('%H:%M')}"
-            if new_end <= new_start:
-                st.error("還車時間必須晚於取車時間！")
+            s_str = f"{e_sd.isoformat()} {e_st.strftime('%H:%M')}"
+            e_str = f"{e_ed.isoformat()} {e_et.strftime('%H:%M')}"
+            if e_str <= s_str:
+                st.error("預約還車時間必須晚於取車時間！")
+            elif not e_ret and has_conflict(all_bookings, e_plate, s_str, e_str, exclude_id=bid):
+                st.error("更新失敗：該時段與其他未結案訂單撞期！")
             else:
-                ok, msg = update_booking(b["id"], e_plate, new_start, new_end, e_status, e_name, e_phone, e_loc, e_notes)
+                updated_b = {
+                    "booking_id": bid,
+                    "vehicle_plate": e_plate,
+                    "start_datetime": s_str,
+                    "end_datetime": e_str,
+                    "accessories": e_acc.strip(),
+                    "status": new_status,
+                    "picked_up": "TRUE" if e_picked else "FALSE",
+                    "pickup_datetime": e_pk_dt.strip(),
+                    "pickup_mileage": e_pk_mil.strip(),
+                    "pickup_store": "" if e_pk_store == "未指定" else e_pk_store,
+                    "pickup_staff": e_pk_staff.strip(),
+                    "returned": "TRUE" if e_ret else "FALSE",
+                    "return_datetime": e_rt_dt.strip(),
+                    "return_mileage": e_rt_mil.strip(),
+                    "return_store": "" if e_rt_store == "未指定" else e_rt_store,
+                    "return_staff": e_rt_staff.strip(),
+                    "customer_id_number": e_cid.strip().upper(),
+                    "customer_name": e_name.strip(),
+                    "phone": protect_phone_for_sheet(e_phone),
+                    "rent_city": "" if e_city == "未指定" else e_city,
+                    "rent_district": "" if e_dist == "未指定" else e_dist,
+                    "location_code": e_loc_code.strip(),
+                    "total_rent": e_rent.strip(),
+                    "deposit": e_dep.strip(),
+                    "balance": bal_str,
+                    "accessory_value": e_acc_val.strip(),
+                    "overtime_fee": e_ovt.strip(),
+                    "fuel_fee": e_fuel.strip(),
+                    "repair_fee": e_rep.strip(),
+                    "loss_of_use_fee": e_loss.strip(),
+                    "depreciation_fee": e_depr.strip(),
+                    "tax_fee": e_tax.strip(),
+                    "accessory_damage_fee": e_admg.strip(),
+                    "notes": e_notes.strip(),
+                }
+                ok, msg = update_booking_in_sheet(bid, updated_b)
                 if ok:
-                    st.success(msg)
+                    st.success(f"已更新訂單 {bid}（狀態：{new_status}）！")
                     st.rerun()
                 else:
                     st.error(msg)
         if del_clicked:
-            delete_booking(b["id"])
-            if "booking_id" in st.query_params:
-                del st.query_params["booking_id"]
-            st.success("已刪除！")
-            st.rerun()
+            ok, msg = delete_booking_from_sheet(bid)
+            if ok:
+                if "booking_id" in st.query_params:
+                    del st.query_params["booking_id"]
+                st.success("已刪除訂單！")
+                st.rerun()
+            else:
+                st.error(msg)
 
-# -------------------- 單筆車輛編輯 / 刪除表單元件（僅限車輛管理分頁） --------------------
+# -------------------- 單筆車輛編輯 / 刪除元件 --------------------
 def render_vehicle_editor(v, key_prefix="vedit"):
     plate = v["plate"]
     current_company = v["company"] if v["company"] in COMPANY_NAMES else "未指定"
@@ -572,13 +802,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
         c1, c2 = st.columns(2)
         with c1:
             e_model = st.text_input("車款", value=v["model"], key=f"{key_prefix}_m_{plate}")
-            e_company = st.selectbox(
-                "公司名字（統編自動帶入）",
-                COMPANY_NAMES,
-                index=company_idx,
-                format_func=format_company_option,
-                key=f"{key_prefix}_co_{plate}",
-            )
+            e_company = st.selectbox("公司名字（統編自動帶入）", COMPANY_NAMES, index=company_idx, format_func=format_company_option, key=f"{key_prefix}_co_{plate}")
             seat_idx = SEAT_OPTIONS.index(v["seats"]) if v["seats"] in SEAT_OPTIONS else 0
             e_seats = st.selectbox("座位數 / 車型分類", SEAT_OPTIONS, index=seat_idx, key=f"{key_prefix}_s_{plate}")
             e_year = st.text_input("年份", value=v["year"], key=f"{key_prefix}_y_{plate}")
@@ -595,7 +819,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
             e_insp_mil = st.text_input("驗車里程", value=v["inspection_mileage"], key=f"{key_prefix}_inm_{plate}")
         e_notes = st.text_area("備註", value=v["notes"], key=f"{key_prefix}_no_{plate}")
 
-        b1, b2 = st.columns([1, 1])
+        b1, b2 = st.columns(2)
         with b1:
             save_v = st.form_submit_button("💾 更新至 Google 試算表", use_container_width=True)
         with b2:
@@ -634,7 +858,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
             else:
                 st.error(msg)
 
-# -------------------- 單筆客戶編輯 / 刪除元件（縣市/鄉鎮區即時連動） --------------------
+# -------------------- 單筆客戶編輯 / 刪除元件 --------------------
 def render_customer_editor(c, key_prefix="cedit"):
     id_num = c["id_number"]
     cur_city = c["city"] if c["city"] in CITY_LIST else "未指定"
@@ -652,8 +876,7 @@ def render_customer_editor(c, key_prefix="cedit"):
     with ac2:
         dist_options = TAIWAN_DISTRICTS.get(e_city, ["未指定"])
         cur_dist = c["district"] if c["district"] in dist_options else dist_options[0]
-        dist_idx = dist_options.index(cur_dist)
-        e_dist = st.selectbox("鄉鎮市區", dist_options, index=dist_idx, key=f"{key_prefix}_ds_{id_num}")
+        e_dist = st.selectbox("鄉鎮市區", dist_options, index=dist_options.index(cur_dist), key=f"{key_prefix}_ds_{id_num}")
     with ac3:
         e_addr = st.text_input("詳細地址", value=c["address"], key=f"{key_prefix}_ad_{id_num}")
 
@@ -666,7 +889,7 @@ def render_customer_editor(c, key_prefix="cedit"):
         e_email = st.text_input("e-Mail", value=c["email"], key=f"{key_prefix}_em_{id_num}")
     e_notes = st.text_area("備註", value=c["notes"], key=f"{key_prefix}_no_{id_num}")
 
-    b1, b2 = st.columns([1, 1])
+    b1, b2 = st.columns(2)
     with b1:
         if st.button("💾 更新客戶資料", use_container_width=True, key=f"{key_prefix}_save_{id_num}"):
             updated_c = {
@@ -700,6 +923,7 @@ def render_customer_editor(c, key_prefix="cedit"):
 all_vehicles = get_vehicles()
 active_vehicles = [v for v in all_vehicles if v["status"] != "停用報廢"]
 all_customers = get_customers()
+bookings = get_bookings()
 today = date.today()
 
 title_col, add_btn_col = st.columns([5, 1])
@@ -725,10 +949,9 @@ with col_filter:
     selected_model = st.selectbox("篩選車款", models)
 
 if add_clicked:
-    open_add_booking_dialog(active_vehicles, all_customers, start_date)
+    open_add_booking_dialog(active_vehicles, all_customers, bookings, start_date)
 
 vehicles = active_vehicles if selected_model == "全部車款" else [v for v in active_vehicles if v["model"] == selected_model]
-bookings = get_bookings()
 
 # -------------------- 分頁切換 --------------------
 tab_schedule, tab_list, tab_vehicles, tab_customers = st.tabs(["📅 30天排車單", "📋 區間訂單明細", "🚘 車輛管理", "👥 客戶管理"])
@@ -741,7 +964,7 @@ total_window_minutes = NUM_DAYS * 24 * 60
 
 with tab_schedule:
     if not vehicles:
-        st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛，請先到「🚘 車輛管理」分頁新增或檢查試算表內容。")
+        st.info("目前 Google 試算表的 `vehicles` 工作表還沒有「可排車」的車輛，請先到「🚘 車輛管理」分頁新增。")
     else:
         st.markdown(
             """
@@ -750,9 +973,11 @@ with tab_schedule:
                 &nbsp;&nbsp;
                 <span style="display:inline-block;width:12px;height:12px;background:#10b981;border-radius:2px;margin-right:4px;"></span>出租中
                 &nbsp;&nbsp;
+                <span style="display:inline-block;width:12px;height:12px;background:#64748b;border-radius:2px;margin-right:4px;"></span>已還車
+                &nbsp;&nbsp;
                 <span style="display:inline-block;width:12px;height:12px;background:#ef4444;border-radius:2px;margin-right:4px;"></span>維修中
                 &nbsp;&nbsp;
-                <span style="color:#64748b; font-size:12px;">（💡 點擊「車號」可檢視車輛訊息，點擊「訂單長條」可查看訂單詳情）</span>
+                <span style="color:#64748b; font-size:12px;">（💡 點擊「車號」檢視車輛資訊，點擊「訂單長條」進行領車/還車/編輯）</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -761,107 +986,37 @@ with tab_schedule:
         html = """
         <style>
         .dispatch-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 12px;
-            text-align: center;
-            background-color: #ffffff;
-            color: #111827;
-            table-layout: fixed;
+            width: 100%; border-collapse: collapse; font-size: 12px; text-align: center;
+            background-color: #ffffff; color: #111827; table-layout: fixed;
         }
         .dispatch-table th, .dispatch-table td {
-            border: 1px solid #cbd5e1;
-            padding: 0;
-            height: 38px;
-            vertical-align: middle;
+            border: 1px solid #cbd5e1; padding: 0; height: 38px; vertical-align: middle;
         }
-        .dispatch-table th.weekend {
-            background-color: #fee2e2;
-            color: #b91c1c;
-        }
-        .dispatch-table td.model-col {
-            font-weight: bold;
-            background-color: #f8fafc;
-            width: 90px;
-        }
-        .dispatch-table td.plate-col {
-            font-weight: 600;
-            background-color: #f1f5f9;
-            width: 90px;
-        }
+        .dispatch-table th.weekend { background-color: #fee2e2; color: #b91c1c; }
+        .dispatch-table td.model-col { font-weight: bold; background-color: #f8fafc; width: 90px; }
+        .dispatch-table td.plate-col { font-weight: 600; background-color: #f1f5f9; width: 90px; }
         a.plate-link {
-            color: #1d4ed8 !important;
-            text-decoration: none !important;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 100%;
-            height: 100%;
-            font-weight: 700;
-            transition: background-color 0.15s ease;
+            color: #1d4ed8 !important; text-decoration: none !important;
+            display: flex; align-items: center; justify-content: center;
+            width: 100%; height: 100%; font-weight: 700;
         }
-        a.plate-link:hover {
-            background-color: #dbeafe;
-            text-decoration: underline !important;
-        }
-        .timeline-cell {
-            position: relative;
-            padding: 0 !important;
-            height: 40px;
-        }
-        .timeline-bg {
-            display: flex;
-            width: 100%;
-            height: 100%;
-        }
-        .timeline-day-bg {
-            flex: 1;
-            border-right: 1px solid #e2e8f0;
-            height: 100%;
-            box-sizing: border-box;
-        }
-        .timeline-day-bg:last-child {
-            border-right: none;
-        }
-        .timeline-day-bg.weekend-bg {
-            background-color: #fff1f2;
-        }
+        a.plate-link:hover { background-color: #dbeafe; text-decoration: underline !important; }
+        .timeline-cell { position: relative; padding: 0 !important; height: 40px; }
+        .timeline-bg { display: flex; width: 100%; height: 100%; }
+        .timeline-day-bg { flex: 1; border-right: 1px solid #e2e8f0; height: 100%; box-sizing: border-box; }
+        .timeline-day-bg:last-child { border-right: none; }
+        .timeline-day-bg.weekend-bg { background-color: #fff1f2; }
         a.booking-bar {
-            position: absolute;
-            top: 5px;
-            height: 30px;
-            color: #ffffff !important;
-            text-decoration: none !important;
-            border-radius: 4px;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 0 5px;
-            font-size: 11px;
-            font-weight: 600;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            box-sizing: border-box;
-            border: 1px solid rgba(255, 255, 255, 0.75);
-            z-index: 2;
-            cursor: pointer;
-            transition: filter 0.15s ease, transform 0.15s ease;
+            position: absolute; top: 5px; height: 30px; color: #ffffff !important;
+            text-decoration: none !important; border-radius: 4px;
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 0 5px; font-size: 11px; font-weight: 600; white-space: nowrap;
+            overflow: hidden; text-overflow: ellipsis; box-sizing: border-box;
+            border: 1px solid rgba(255, 255, 255, 0.75); z-index: 2; cursor: pointer;
         }
-        a.booking-bar:hover {
-            filter: brightness(1.1);
-            z-index: 5;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-        }
-        .bar-time {
-            font-size: 10px;
-            font-weight: 400;
-            opacity: 0.92;
-        }
-        .bar-label {
-            margin: 0 auto;
-            padding: 0 3px;
-        }
+        a.booking-bar:hover { filter: brightness(1.1); z-index: 5; box-shadow: 0 2px 6px rgba(0,0,0,0.25); }
+        .bar-time { font-size: 10px; font-weight: 400; opacity: 0.92; }
+        .bar-label { margin: 0 auto; padding: 0 3px; }
         </style>
         <div style="overflow-x:auto;">
         <table class="dispatch-table">
@@ -889,8 +1044,7 @@ with tab_schedule:
 
         bg_cells_html = '<div class="timeline-bg">'
         for d_obj in date_list:
-            wd = d_obj.weekday()
-            cls = "timeline-day-bg weekend-bg" if wd >= 5 else "timeline-day-bg"
+            cls = "timeline-day-bg weekend-bg" if d_obj.weekday() >= 5 else "timeline-day-bg"
             bg_cells_html += f'<div class="{cls}"></div>'
         bg_cells_html += '</div>'
 
@@ -901,149 +1055,134 @@ with tab_schedule:
                 html += "<tr>"
                 if idx == 0:
                     html += f'<td class="model-col" rowspan="{rowspan}">{model_name}</td>'
-                html += (
-                    f'<td class="plate-col">'
-                    f'<a href="?plate={plate}" target="_self" class="plate-link" title="點我檢視 {plate} 車輛訊息">{plate}</a>'
-                    f'</td>'
-                )
+                html += f'<td class="plate-col"><a href="?plate={plate}" target="_self" class="plate-link">{plate}</a></td>'
 
-                v_bookings = []
+                bars_html = ""
                 for b in bookings:
                     if b["vehicle_plate"] != plate:
                         continue
-                    s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
-                    e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
-                    if e_dt > window_start_dt and s_dt < window_end_dt:
-                        v_bookings.append((s_dt, e_dt, b))
+                    s_dt = parse_dt_safe(b["start_datetime"])
+                    e_dt = parse_dt_safe(b["end_datetime"])
+                    if not s_dt or not e_dt or not (e_dt > window_start_dt and s_dt < window_end_dt):
+                        continue
 
-                bars_html = ""
-                for s_dt, e_dt, b in v_bookings:
                     clamped_start = max(s_dt, window_start_dt)
                     clamped_end = min(e_dt, window_end_dt)
-
                     start_min = (clamped_start - window_start_dt).total_seconds() / 60.0
                     end_min = (clamped_end - window_start_dt).total_seconds() / 60.0
-
                     left_pct = (start_min / total_window_minutes) * 100.0
                     width_pct = max(((end_min - start_min) / total_window_minutes) * 100.0, 0.8)
 
                     color = STATUS_COLORS.get(b["status"], "#64748b")
-                    label = b["location_code"] or b["status"]
-                    start_time_str = b["start_datetime"][11:16] if s_dt >= window_start_dt else ""
-                    end_time_str = b["end_datetime"][11:16] if e_dt <= window_end_dt else ""
-                    tooltip = f"{b['status']}｜{b['customer_name'] or '-'}｜{b['start_datetime']} ~ {b['end_datetime']}｜點我查看詳情"
+                    label = b["location_code"] or b["customer_name"] or b["status"]
+                    st_str = s_dt.strftime("%H:%M") if s_dt >= window_start_dt else ""
+                    et_str = e_dt.strftime("%H:%M") if e_dt <= window_end_dt else ""
+                    tooltip = f"【{b['status']}】{b['customer_name'] or '-'}｜{b['start_datetime']} ~ {b['end_datetime']}"
 
                     bars_html += (
-                        f'<a href="?booking_id={b["id"]}" target="_self" class="booking-bar" '
+                        f'<a href="?booking_id={b["booking_id"]}" target="_self" class="booking-bar" '
                         f'style="left:{left_pct:.3f}%; width:{width_pct:.3f}%; background:{color};" title="{tooltip}">'
-                        f'<span class="bar-time">{start_time_str}</span>'
+                        f'<span class="bar-time">{st_str}</span>'
                         f'<span class="bar-label">{label}</span>'
-                        f'<span class="bar-time">{end_time_str}</span>'
+                        f'<span class="bar-time">{et_str}</span>'
                         f'</a>'
                     )
 
-                html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg_cells_html}{bars_html}</td>'
-                html += "</tr>"
+                html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg_cells_html}{bars_html}</td></tr>'
 
         html += "</tbody></table></div>"
         st.markdown(html, unsafe_allow_html=True)
 
-        # ---------- 點擊車號後顯示該台車的車輛訊息（唯讀） ----------
+        # 點擊車號 → 顯示唯讀車輛訊息
         selected_plate = st.query_params.get("plate")
         if selected_plate:
             selected_v = next((v for v in all_vehicles if v["plate"] == selected_plate), None)
             if selected_v:
                 st.divider()
-                vh_c1, vh_c2 = st.columns([4, 1])
-                with vh_c1:
+                vc1, vc2 = st.columns([4, 1])
+                with vc1:
                     badge = "🟢" if selected_v["status"] == "可排車" else ("🟡" if selected_v["status"] == "長租中" else "⚪")
                     st.subheader(f"🚘 車輛訊息：{badge} {selected_v['model']} ｜ {selected_v['plate']}（唯讀）")
-                with vh_c2:
+                with vc2:
                     if st.button("✖️ 關閉車輛資訊", use_container_width=True):
                         del st.query_params["plate"]
                         st.rerun()
-
                 render_vehicle_readonly(selected_v)
 
-        # ---------- 點擊長條後顯示該筆訂單詳情 ----------
-        selected_id_str = st.query_params.get("booking_id")
-        if selected_id_str:
-            try:
-                selected_b = get_booking_by_id(int(selected_id_str))
-            except ValueError:
-                selected_b = None
-
+        # 點擊訂單長條 → 顯示完整訂單編輯（預約/領車/還車）
+        selected_bid = st.query_params.get("booking_id")
+        if selected_bid:
+            selected_b = next((b for b in bookings if b["booking_id"] == selected_bid), None)
             if selected_b:
                 st.divider()
-                h_col1, h_col2 = st.columns([4, 1])
-                with h_col1:
-                    st.subheader(
-                        f"🔎 已選取訂單：【{selected_b['status']}】{selected_b['vehicle_plate']} ｜ {selected_b['start_datetime']} ~ {selected_b['end_datetime']}"
-                    )
-                with h_col2:
-                    if st.button("✖️ 關閉詳情", use_container_width=True):
+                bc1, bc2 = st.columns([4, 1])
+                with bc1:
+                    st.subheader(f"🔎 訂單管理：【{selected_b['status']}】{selected_b['vehicle_plate']} ｜ {selected_b['customer_name'] or '-'}")
+                with bc2:
+                    if st.button("✖️ 關閉訂單", use_container_width=True):
                         del st.query_params["booking_id"]
                         st.rerun()
-
-                render_booking_editor(selected_b, active_vehicles, all_customers, key_prefix="clicked")
+                render_booking_editor(selected_b, active_vehicles, all_customers, bookings, key_prefix="clicked")
 
 with tab_list:
-    st.subheader(f"📋 區間訂單明細（{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}）")
+    lc1, lc2 = st.columns([4, 1])
+    with lc1:
+        st.subheader(f"📋 區間訂單明細（{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}）")
+    with lc2:
+        if st.button("🔄 重新整理訂單", use_container_width=True, key="refresh_bookings"):
+            get_bookings.clear()
+            st.rerun()
 
-    window_bookings = []
-    for b in bookings:
-        s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
-        e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
-        if (e_dt > window_start_dt and s_dt < window_end_dt) and (
-            selected_model == "全部車款" or any(v["plate"] == b["vehicle_plate"] for v in vehicles)
-        ):
-            window_bookings.append(b)
+    window_bookings = [
+        b for b in bookings
+        if parse_dt_safe(b["end_datetime"]) > window_start_dt
+        and parse_dt_safe(b["start_datetime"]) < window_end_dt
+        and (selected_model == "全部車款" or any(v["plate"] == b["vehicle_plate"] for v in vehicles))
+    ]
 
     if not window_bookings:
-        st.info("這個 30 天區間內目前還沒有排車紀錄，可以點右上角的「➕ 新增排車」加入第一筆！")
+        st.info("這個 30 天區間內目前還沒有排車紀錄，請點右上角「➕ 新增排車」加入第一筆！")
     else:
         for b in window_bookings:
-            with st.expander(
-                f"【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['location_code'] or '無標籤'}"
-            ):
-                render_booking_editor(b, active_vehicles, all_customers, key_prefix="tab")
+            icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else ("⚪" if b["status"] == "已還車" else "🔴"))
+            title = f"{icon} 【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['customer_name'] or '-'} ｜ {b['location_code'] or '無標籤'}"
+            with st.expander(title):
+                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="tab")
 
 with tab_vehicles:
-    vh_col1, vh_col2, vh_col3 = st.columns([4, 1, 1])
-    with vh_col1:
+    vh1, vh2, vh3 = st.columns([4, 1, 1])
+    with vh1:
         st.subheader("🚘 車輛資料庫（即時連動 Google 試算表）")
-    with vh_col2:
+    with vh2:
         if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles"):
             get_vehicles.clear()
             st.rerun()
-    with vh_col3:
+    with vh3:
         if st.button("➕ 新增車輛", use_container_width=True, type="primary"):
             open_add_vehicle_dialog()
 
     if not all_vehicles:
-        st.info("試算表 `vehicles` 目前還沒有任何車輛資料，請點右上角「➕ 新增車輛」或在 Google 試算表直接貼上！")
+        st.info("試算表 `vehicles` 目前還沒有任何車輛資料。")
     else:
         for v in all_vehicles:
             badge = "🟢" if v["status"] == "可排車" else ("🟡" if v["status"] == "長租中" else "⚪")
-            company_label = f"{v['company']}（{v['tax_id']}）" if v["company"] else "未指定公司"
-            summary = f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {company_label} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"
-            with st.expander(summary):
+            comp = f"{v['company']}（{v['tax_id']}）" if v["company"] else "未指定公司"
+            with st.expander(f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {comp} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"):
                 render_vehicle_editor(v, key_prefix="vedit")
 
 with tab_customers:
-    cu_col1, cu_col2, cu_col3 = st.columns([4, 1, 1])
-    with cu_col1:
+    cu1, cu2, cu3 = st.columns([4, 1, 1])
+    with cu1:
         st.subheader("👥 客戶資料庫（即時連動 Google 試算表）")
-    with cu_col2:
+    with cu2:
         if st.button("🔄 重新整理", use_container_width=True, key="refresh_customers"):
             get_customers.clear()
             st.rerun()
-    with cu_col3:
+    with cu3:
         if st.button("➕ 新增客戶", use_container_width=True, type="primary"):
             open_add_customer_dialog()
 
     search_kw = st.text_input("🔎 搜尋客戶（輸入姓名、身分證字號或電話）", key="search_customer_kw").strip()
-
     filtered_customers = [
         c for c in all_customers
         if not search_kw or (
@@ -1055,12 +1194,11 @@ with tab_customers:
     ]
 
     if not all_customers:
-        st.info("試算表 `customers` 目前還沒有任何客戶資料，請點右上角「➕ 新增客戶」開始建檔！")
+        st.info("試算表 `customers` 目前還沒有任何客戶資料。")
     elif not filtered_customers:
         st.warning("找不到符合搜尋條件的客戶。")
     else:
         for c in filtered_customers:
             full_addr = f"{c['city']}{c['district']}{c['address']}".strip() or "未填寫地址"
-            summary = f"👤 {c['name']} ｜ {c['id_number']} ｜ 📞 {c['phone'] or '-'} ｜ 📍 {full_addr}"
-            with st.expander(summary):
+            with st.expander(f"👤 {c['name']} ｜ {c['id_number']} ｜ 📞 {c['phone'] or '-'} ｜ 📍 {full_addr}"):
                 render_customer_editor(c, key_prefix="cedit")
