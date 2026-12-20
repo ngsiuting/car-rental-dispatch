@@ -221,9 +221,18 @@ def delete_staff_from_sheet(username):
     if ok: get_staff.clear()
     return ok, msg
 
-# -------------------- 員工登入驗證畫面 --------------------
+# -------------------- 員工登入驗證畫面（支援 URL 自動恢復登入） --------------------
 if "current_user" not in st.session_state:
     st.session_state["current_user"] = None
+
+# 從網址參數自動恢復登入狀態（避免點擊排車單 <a> 連結重新載入時被登出）
+if not st.session_state["current_user"] and "user" in st.query_params:
+    saved_u = str(st.query_params.get("user", "")).strip()
+    if saved_u:
+        staff_list = get_staff()
+        matched = next((s for s in staff_list if s["username"] == saved_u and s["active"]), None)
+        if matched:
+            st.session_state["current_user"] = matched
 
 if not st.session_state["current_user"]:
     st.markdown("<div style='height:40px;'></div>", unsafe_allow_html=True)
@@ -248,12 +257,14 @@ if not st.session_state["current_user"]:
                         st.error("此帳號已停用，請聯繫管理員！")
                     else:
                         st.session_state["current_user"] = matched
+                        st.query_params["user"] = matched["username"]
                         st.rerun()
     st.stop()
 
 current_user = st.session_state["current_user"]
 is_admin = current_user["role"] == "管理員"
 staff_name = current_user["name"]
+current_username = current_user["username"]
 
 # -------------------- Google Sheets：vehicles --------------------
 @st.cache_data(ttl=30)
@@ -1193,6 +1204,7 @@ with st.sidebar:
     st.caption(f"👤 **{staff_name}**（{current_user['role']}）")
     if st.button("🚪 登出", use_container_width=True, key="logout_btn"):
         st.session_state["current_user"] = None
+        st.query_params.clear()
         st.rerun()
 
     st.divider()
@@ -1207,7 +1219,9 @@ with st.sidebar:
     if is_admin:
         menu_options.append("🔐 員工管理")
 
-    selected_menu = st.radio("功能選單", menu_options, label_visibility="collapsed")
+    # 若網址帶有 plate 或 booking_id，預設停留在「📅 30天排車單」
+    default_menu_idx = 1 if ("plate" in st.query_params or "booking_id" in st.query_params) else 0
+    selected_menu = st.radio("功能選單", menu_options, index=default_menu_idx, label_visibility="collapsed")
     st.divider()
     add_clicked = st.button("➕ 新增排車", use_container_width=True, type="primary")
 
@@ -1308,7 +1322,6 @@ if selected_menu == "🏠 今日待辦首頁":
 
     st.divider()
 
-    # 整理狀態寫回 Google 試算表（保留原本的預約時間與格式，避免試算表自動轉型跑掉）
     def _toggle_prepared(b, checked):
         raw_notes = str(b.get("notes", "") or "")
         tag = "【已整理】"
@@ -1445,7 +1458,7 @@ elif selected_menu == "📅 30天排車單":
                 plate = v["plate"]
                 html += "<tr>"
                 if idx == 0: html += f'<td class="model-col" rowspan="{len(v_list)}">{model_name}</td>'
-                html += f'<td class="plate-col"><a href="?plate={plate}" target="_self" class="plate-link">{plate}</a></td>'
+                html += f'<td class="plate-col"><a href="?user={current_username}&plate={plate}" target="_self" class="plate-link">{plate}</a></td>'
                 bars_html = ""
                 for b in bookings:
                     if b["vehicle_plate"] != plate: continue
@@ -1459,7 +1472,7 @@ elif selected_menu == "📅 30天排車單":
                     st_str = s_dt.strftime("%H:%M") if s_dt >= window_start_dt else ""
                     et_str = e_dt.strftime("%H:%M") if e_dt <= window_end_dt else ""
                     tooltip = f"【{b['status']}】{b['customer_name'] or '-'}｜{b['start_datetime']} ~ {b['end_datetime']}"
-                    bars_html += f'<a href="?booking_id={b["booking_id"]}" target="_self" class="booking-bar" style="left:{lp:.3f}%; width:{wp:.3f}%; background:{color};" title="{tooltip}"><span class="bar-time">{st_str}</span><span class="bar-label">{label}</span><span class="bar-time">{et_str}</span></a>'
+                    bars_html += f'<a href="?user={current_username}&booking_id={b["booking_id"]}" target="_self" class="booking-bar" style="left:{lp:.3f}%; width:{wp:.3f}%; background:{color};" title="{tooltip}"><span class="bar-time">{st_str}</span><span class="bar-label">{label}</span><span class="bar-time">{et_str}</span></a>'
                 html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg_cells_html}{bars_html}</td></tr>'
         st.markdown(html + "</tbody></table></div>", unsafe_allow_html=True)
 
