@@ -1,7 +1,6 @@
 import streamlit as st
 import sqlite3
-import calendar
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timedelta
 
 st.set_page_config(page_title="租車排車單系統", layout="wide")
 
@@ -127,7 +126,7 @@ STATUS_COLORS = {
 
 # -------------------- 彈出視窗：新增排車 --------------------
 @st.dialog("➕ 新增排車 / 預約")
-def open_add_booking_dialog(all_vehicles, default_year, default_month):
+def open_add_booking_dialog(all_vehicles, default_start_date):
     with st.form("add_booking_form", clear_on_submit=True):
         plate_options = [v["plate"] for v in all_vehicles]
         f_plate = st.selectbox("選擇車號", plate_options)
@@ -135,10 +134,10 @@ def open_add_booking_dialog(all_vehicles, default_year, default_month):
 
         c1, c2 = st.columns(2)
         with c1:
-            f_start_date = st.date_input("取車日期", value=date(default_year, default_month, 1))
+            f_start_date = st.date_input("取車日期", value=default_start_date)
             f_start_time = st.time_input("取車時間", value=time(9, 0))
         with c2:
-            f_end_date = st.date_input("還車日期", value=date(default_year, default_month, 1))
+            f_end_date = st.date_input("還車日期", value=default_start_date)
             f_end_time = st.time_input("還車時間", value=time(18, 0))
 
         f_loc = st.text_input("地點代碼/短標籤（如 K港、T港、KLOOK、長租）")
@@ -223,36 +222,40 @@ today = date.today()
 
 title_col, add_btn_col = st.columns([5, 1])
 with title_col:
-    st.title("🚗 租車系統 - 整月矩陣排車單")
+    st.title("🚗 租車系統 - 30天矩陣排車單")
 with add_btn_col:
     st.write("")
     st.write("")
     add_clicked = st.button("➕ 新增排車", use_container_width=True, type="primary")
 
-col_y, col_m, col_filter = st.columns([1, 1, 2])
-with col_y:
-    selected_year = st.number_input("年份", min_value=2024, max_value=2035, value=today.year)
-with col_m:
-    selected_month = st.selectbox("月份", list(range(1, 13)), index=today.month - 1)
+NUM_DAYS = 30
+col_date, col_range, col_filter = st.columns([1.2, 1.5, 2])
+with col_date:
+    start_date = st.date_input("開始日期（往後顯示 30 天）", value=today)
+with col_range:
+    end_date = start_date + timedelta(days=NUM_DAYS - 1)
+    st.write("")
+    st.write("")
+    st.caption(f"📅 顯示區間：**{start_date.strftime('%Y/%m/%d')}** ～ **{end_date.strftime('%Y/%m/%d')}**")
 
 models = ["全部車款"] + sorted(list(set(v["model"] for v in all_vehicles)))
 with col_filter:
     selected_model = st.selectbox("篩選車款", models)
 
 if add_clicked:
-    open_add_booking_dialog(all_vehicles, selected_year, selected_month)
+    open_add_booking_dialog(all_vehicles, start_date)
 
 vehicles = all_vehicles if selected_model == "全部車款" else [v for v in all_vehicles if v["model"] == selected_model]
 bookings = get_bookings()
 
 # -------------------- 分頁切換：排車單 vs 訂單明細 --------------------
-tab_schedule, tab_list = st.tabs(["📅 整月排車單", "📋 當月訂單明細"])
+tab_schedule, tab_list = st.tabs(["📅 30天排車單", "📋 區間訂單明細"])
 
-num_days = calendar.monthrange(selected_year, selected_month)[1]
 weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
-month_start_dt = datetime(selected_year, selected_month, 1, 0, 0)
-month_end_dt = datetime(selected_year, selected_month, num_days, 23, 59)
-total_month_minutes = num_days * 24 * 60
+date_list = [start_date + timedelta(days=i) for i in range(NUM_DAYS)]
+window_start_dt = datetime.combine(start_date, time(0, 0))
+window_end_dt = datetime.combine(end_date, time(23, 59))
+total_window_minutes = NUM_DAYS * 24 * 60
 
 with tab_schedule:
     st.markdown(
@@ -368,15 +371,16 @@ with tab_schedule:
         <th rowspan="2" style="width:90px;">車號</th>
     """
 
-    for d in range(1, num_days + 1):
-        wd = date(selected_year, selected_month, d).weekday()
+    for d_obj in date_list:
+        wd = d_obj.weekday()
         cls = "weekend" if wd >= 5 else ""
         html += f'<th class="{cls}">{weekday_map[wd]}</th>'
     html += "</tr><tr>"
-    for d in range(1, num_days + 1):
-        wd = date(selected_year, selected_month, d).weekday()
+    for idx, d_obj in enumerate(date_list):
+        wd = d_obj.weekday()
         cls = "weekend" if wd >= 5 else ""
-        html += f'<th class="{cls}">{d}</th>'
+        label_d = f"{d_obj.month}/{d_obj.day}" if (idx == 0 or d_obj.day == 1) else f"{d_obj.day}"
+        html += f'<th class="{cls}" style="font-size:11px;">{label_d}</th>'
     html += "</tr></thead><tbody>"
 
     grouped_vehicles = {}
@@ -384,8 +388,8 @@ with tab_schedule:
         grouped_vehicles.setdefault(v["model"], []).append(v)
 
     bg_cells_html = '<div class="timeline-bg">'
-    for d in range(1, num_days + 1):
-        wd = date(selected_year, selected_month, d).weekday()
+    for d_obj in date_list:
+        wd = d_obj.weekday()
         cls = "timeline-day-bg weekend-bg" if wd >= 5 else "timeline-day-bg"
         bg_cells_html += f'<div class="{cls}"></div>'
     bg_cells_html += '</div>'
@@ -405,24 +409,24 @@ with tab_schedule:
                     continue
                 s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
                 e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
-                if e_dt > month_start_dt and s_dt < month_end_dt:
+                if e_dt > window_start_dt and s_dt < window_end_dt:
                     v_bookings.append((s_dt, e_dt, b))
 
             bars_html = ""
             for s_dt, e_dt, b in v_bookings:
-                clamped_start = max(s_dt, month_start_dt)
-                clamped_end = min(e_dt, month_end_dt)
+                clamped_start = max(s_dt, window_start_dt)
+                clamped_end = min(e_dt, window_end_dt)
 
-                start_min = (clamped_start - month_start_dt).total_seconds() / 60.0
-                end_min = (clamped_end - month_start_dt).total_seconds() / 60.0
+                start_min = (clamped_start - window_start_dt).total_seconds() / 60.0
+                end_min = (clamped_end - window_start_dt).total_seconds() / 60.0
 
-                left_pct = (start_min / total_month_minutes) * 100.0
-                width_pct = max(((end_min - start_min) / total_month_minutes) * 100.0, 0.8)
+                left_pct = (start_min / total_window_minutes) * 100.0
+                width_pct = max(((end_min - start_min) / total_window_minutes) * 100.0, 0.8)
 
                 color = STATUS_COLORS.get(b["status"], "#64748b")
                 label = b["location_code"] or b["status"]
-                start_time_str = b["start_datetime"][11:16] if s_dt >= month_start_dt else ""
-                end_time_str = b["end_datetime"][11:16] if e_dt <= month_end_dt else ""
+                start_time_str = b["start_datetime"][11:16] if s_dt >= window_start_dt else ""
+                end_time_str = b["end_datetime"][11:16] if e_dt <= window_end_dt else ""
                 tooltip = f"{b['status']}｜{b['customer_name'] or '-'}｜{b['start_datetime']} ~ {b['end_datetime']}｜點我查看詳情"
 
                 bars_html += (
@@ -434,51 +438,4 @@ with tab_schedule:
                     f'</a>'
                 )
 
-            html += f'<td class="timeline-cell" colspan="{num_days}">{bg_cells_html}{bars_html}</td>'
-            html += "</tr>"
-
-    html += "</tbody></table></div>"
-    st.markdown(html, unsafe_allow_html=True)
-
-    # ---------- 點擊長條後顯示該筆訂單詳情 ----------
-    selected_id_str = st.query_params.get("booking_id")
-    if selected_id_str:
-        try:
-            selected_b = get_booking_by_id(int(selected_id_str))
-        except ValueError:
-            selected_b = None
-
-        if selected_b:
-            st.divider()
-            h_col1, h_col2 = st.columns([4, 1])
-            with h_col1:
-                st.subheader(
-                    f"🔎 已選取訂單：【{selected_b['status']}】{selected_b['vehicle_plate']} ｜ {selected_b['start_datetime']} ~ {selected_b['end_datetime']}"
-                )
-            with h_col2:
-                if st.button("✖️ 關閉詳情", use_container_width=True):
-                    del st.query_params["booking_id"]
-                    st.rerun()
-
-            render_booking_editor(selected_b, all_vehicles, key_prefix="clicked")
-
-with tab_list:
-    st.subheader("📋 當月訂單明細（查看 / 編輯 / 刪除）")
-
-    month_bookings = []
-    for b in bookings:
-        s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
-        e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
-        if (e_dt > month_start_dt and s_dt < month_end_dt) and (
-            selected_model == "全部車款" or any(v["plate"] == b["vehicle_plate"] for v in vehicles)
-        ):
-            month_bookings.append(b)
-
-    if not month_bookings:
-        st.info("這個月份目前還沒有排車紀錄，可以點右上角的「➕ 新增排車」加入第一筆！")
-    else:
-        for b in month_bookings:
-            with st.expander(
-                f"【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['location_code'] or '無標籤'}"
-            ):
-                render_booking_editor(b, all_vehicles, key_prefix="tab")
+            html += f'<td class="timeline-cell" colspan="{NUM_DAYS}">{bg
