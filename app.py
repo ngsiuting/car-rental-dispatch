@@ -18,6 +18,23 @@ STATUS_COLORS = {
 VEHICLE_STATUS_OPTIONS = ["可排車", "長租中", "停用報廢"]
 SEAT_OPTIONS = ["九座", "七座", "五座", "其他"]
 
+# -------------------- 固定公司與統一編號清單 --------------------
+COMPANY_MAP = {
+    "未指定": "",
+    "赫茲租賃有限公司": "23384513",
+    "赫茲國際有限公司": "53900070",
+    "赫日國際有限公司": "83786580",
+    "尚鼎租賃有限公司": "50850836",
+    "地然懺路有限公司": "50802877",
+    "尚允租賃有限公司": "96847510",
+    "尚御租賃有限公司": "96776000",
+}
+COMPANY_NAMES = list(COMPANY_MAP.keys())
+
+def format_company_option(name):
+    tax_id = COMPANY_MAP.get(name, "")
+    return f"{name}（{tax_id}）" if tax_id else name
+
 # -------------------- Google Sheets 車輛讀寫函式 --------------------
 def fetch_sheet_data(sheet_name="vehicles"):
     try:
@@ -235,7 +252,7 @@ def open_add_vehicle_dialog():
         c1, c2 = st.columns(2)
         with c1:
             v_model = st.text_input("車款 *（如 STARIA九座、VIOS）")
-            v_company = st.text_input("公司名字")
+            v_company = st.selectbox("公司名字（統編自動帶入）", COMPANY_NAMES, format_func=format_company_option)
             v_seats = st.selectbox("座位數 / 車型分類", SEAT_OPTIONS)
             v_year = st.text_input("年份")
             v_last_srv = st.text_input("上次保養里程")
@@ -243,7 +260,7 @@ def open_add_vehicle_dialog():
             v_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS)
         with c2:
             v_plate = st.text_input("車號 *（如 RAP-3871）")
-            v_tax_id = st.text_input("統編")
+            st.caption(f"對應統編：**{COMPANY_MAP.get(v_company) or '（未指定）'}**")
             v_color = st.text_input("顏色")
             v_mileage = st.text_input("目前里程數")
             v_ins_due = st.text_input("保險到期日（如 2027-05-01）")
@@ -258,8 +275,8 @@ def open_add_vehicle_dialog():
                 new_data = {
                     "model": v_model.strip(),
                     "plate": v_plate.strip(),
-                    "company": v_company.strip(),
-                    "tax_id": v_tax_id.strip(),
+                    "company": "" if v_company == "未指定" else v_company,
+                    "tax_id": COMPANY_MAP.get(v_company, ""),
                     "seats": v_seats,
                     "color": v_color.strip(),
                     "year": v_year.strip(),
@@ -341,11 +358,20 @@ def render_booking_editor(b, active_vehicles, key_prefix="edit"):
 # -------------------- 單筆車輛編輯 / 刪除表單元件 --------------------
 def render_vehicle_editor(v, key_prefix="vedit"):
     plate = v["plate"]
+    current_company = v["company"] if v["company"] in COMPANY_NAMES else "未指定"
+    company_idx = COMPANY_NAMES.index(current_company)
+
     with st.form(f"{key_prefix}_form_{plate}"):
         c1, c2 = st.columns(2)
         with c1:
             e_model = st.text_input("車款", value=v["model"], key=f"{key_prefix}_m_{plate}")
-            e_company = st.text_input("公司名字", value=v["company"], key=f"{key_prefix}_co_{plate}")
+            e_company = st.selectbox(
+                "公司名字（統編自動帶入）",
+                COMPANY_NAMES,
+                index=company_idx,
+                format_func=format_company_option,
+                key=f"{key_prefix}_co_{plate}",
+            )
             seat_idx = SEAT_OPTIONS.index(v["seats"]) if v["seats"] in SEAT_OPTIONS else 0
             e_seats = st.selectbox("座位數 / 車型分類", SEAT_OPTIONS, index=seat_idx, key=f"{key_prefix}_s_{plate}")
             e_year = st.text_input("年份", value=v["year"], key=f"{key_prefix}_y_{plate}")
@@ -355,7 +381,7 @@ def render_vehicle_editor(v, key_prefix="vedit"):
             e_status = st.selectbox("車輛狀態", VEHICLE_STATUS_OPTIONS, index=st_idx, key=f"{key_prefix}_st_{plate}")
         with c2:
             st.text_input("車號（不可修改）", value=plate, disabled=True, key=f"{key_prefix}_pl_{plate}")
-            e_tax_id = st.text_input("統編", value=v["tax_id"], key=f"{key_prefix}_tx_{plate}")
+            st.text_input("統編（依公司自動帶入）", value=COMPANY_MAP.get(e_company, v["tax_id"]), disabled=True, key=f"{key_prefix}_tx_{plate}")
             e_color = st.text_input("顏色", value=v["color"], key=f"{key_prefix}_cl_{plate}")
             e_mileage = st.text_input("目前里程數", value=v["mileage"], key=f"{key_prefix}_mi_{plate}")
             e_ins_due = st.text_input("保險到期日", value=v["insurance_due"], key=f"{key_prefix}_isd_{plate}")
@@ -372,8 +398,8 @@ def render_vehicle_editor(v, key_prefix="vedit"):
             updated_data = {
                 "model": e_model.strip(),
                 "plate": plate,
-                "company": e_company.strip(),
-                "tax_id": e_tax_id.strip(),
+                "company": "" if e_company == "未指定" else e_company,
+                "tax_id": COMPANY_MAP.get(e_company, ""),
                 "seats": e_seats,
                 "color": e_color.strip(),
                 "year": e_year.strip(),
@@ -691,6 +717,7 @@ with tab_vehicles:
     else:
         for v in all_vehicles:
             badge = "🟢" if v["status"] == "可排車" else ("🟡" if v["status"] == "長租中" else "⚪")
-            summary = f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"
+            company_label = f"{v['company']}（{v['tax_id']}）" if v["company"] else "未指定公司"
+            summary = f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {company_label} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"
             with st.expander(summary):
                 render_vehicle_editor(v, key_prefix="vedit")
