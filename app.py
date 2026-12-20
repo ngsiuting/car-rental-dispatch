@@ -1,4 +1,5 @@
 import os
+import json
 from datetime import datetime, date, time, timedelta
 import pandas as pd
 import requests
@@ -6,11 +7,26 @@ import gspread
 import streamlit as st
 from docxtpl import DocxTemplate
 from google.oauth2.service_account import Credentials
+from google import genai
+from google.genai import types
 
 st.set_page_config(page_title="租車排車單 & 罰單轉責系統", layout="wide")
 
 # -------------------- Google Sheets API 設定（租車主系統） --------------------
 GAS_URL = "https://script.google.com/macros/s/AKfycbyKTgLqL-0c2zaaRSGncwBzYttPWZRNCT4z-MAtHfwUXLazkUH3TqKvHtl1SzcFNaDeuw/exec"
+
+# -------------------- Google AI (Gemini) 設定 --------------------
+GEMINI_MODEL = "gemini-2.5-flash"
+
+def get_gemini_client():
+    api_key = ""
+    if "GEMINI_API_KEY" in st.secrets:
+        api_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+    elif os.getenv("GEMINI_API_KEY"):
+        api_key = os.getenv("GEMINI_API_KEY").strip()
+    if not api_key:
+        return None
+    return genai.Client(api_key=api_key)
 
 # -------------------- 紅單系統設定 --------------------
 TICKET_SHEET_NAME = "罰單轉責管理總表"
@@ -1307,6 +1323,7 @@ with st.sidebar:
         "🚘 車輛管理",
         "👥 客戶管理",
         "🚨 罰單轉責管理",
+        "🤖 AI 助手",
     ]
     if is_admin:
         menu_options.append("🔐 員工管理")
@@ -1377,7 +1394,6 @@ if selected_menu == "🏠 今日待辦首頁":
         d = parse_dt_safe(dt_str)
         return d is not None and d.date() == target_date
 
-    # 依所屬分區篩選車輛
     home_vehicles = (
         all_vehicles if home_branch == "全部分區"
         else [v for v in all_vehicles if v.get("branch", "總公司") == home_branch]
@@ -1783,7 +1799,180 @@ elif selected_menu == "🚨 罰單轉責管理":
         with t5:
             st.dataframe(t_df.drop(columns=["row_idx"]), use_container_width=True)
 
-# ==================== 頁面 6：員工管理（僅管理員） ====================
+# ==================== 頁面 6：AI 助手（截圖一鍵建單 ＋ 即時查車問答） ====================
+elif selected_menu == "🤖 AI 助手":
+    ai_client = get_gemini_client()
+    if not ai_client:
+        st.warning("⚠️ 尚未設定 `GEMINI_API_KEY`！請到 Streamlit Cloud 的 **App Settings → Secrets** 加上：\n\n```toml\nGEMINI_API_KEY = \"你的API金鑰\"\n```")
+        st.stop()
+
+    ai_tab1, ai_tab2 = st.tabs(["📸 截圖一鍵建單", "💬 即時查車與營運問答"])
+
+    with ai_tab1:
+        st.caption("上傳 Klook / Trip / Gogoout / KKday / 固得 / LINE 對話的訂單截圖，AI 會自動辨識並帶入欄位")
+        uploaded_img = st.file_uploader("上傳訂單截圖（支援 PNG / JPG / JPEG / WEBP）", type=["png", "jpg", "jpeg", "webp"], key="ai_order_img")
+        if uploaded_img:
+            st.image(uploaded_img, width=360, caption="已上傳的截圖")
+            if st.button("🤖 AI 自動辨識訂單欄位", type="primary", key="ai_parse_btn"):
+                with st.spinner("Gemini AI 辨識中，請稍候..."):
+                    try:
+                        img_bytes = uploaded_img.getvalue()
+                        mime_type = uploaded_img.type or "image/jpeg"
+                        prompt = (
+                            "你是一個台灣租車系統的資料擷取助手。請仔細辨識這張訂單截圖中的資訊，並嚴格只回傳 JSON 物件（不要有 markdown ``` 標記），欄位如下：\n"
+                            "{\n"
+                            '  "source": "只能是以下之一：門市訂單, Klook, Trip, Gogoout, KKday, 固得, 其他",\n'
+                            '  "platform_order_id": "平台訂單編號（無則空字串）",\n'
+                            '  "customer_name": "租用人姓名（無則空字串）",\n'
+                            '  "phone": "聯絡電話（保留開頭0，無則空字串）",\n'
+                            '  "start_date": "YYYY-MM-DD（無則空字串）",\n'
+                            '  "start_time": "HH:MM（24小時制，無則09:00）",\n'
+                            '  "end_date": "YYYY-MM-DD（無則空字串）",\n'
+                            '  "end_time": "HH:MM（24小時制，無則18:00）",\n'
+                            '  "pickup_store": "只能是以下之一：未指定, 左營, 高雄, 小港, 燕巢, 板橋, 台北車站, 桃園機場",\n'
+                            '  "return_store": "只能是以下之一：未指定, 左營, 高雄, 小港, 燕巢, 板橋, 台北車站, 桃園機場",\n'
+                            '  "total_rent": "純數字租金總額（無則0）",\n'
+                            '  "notes": "其他重要備註（例如車型需求、航班編號、配件等，無則空字串）"\n'
+                            "}"
+                        )
+                        resp = ai_client.models.generate_content(
+                            model=GEMINI_MODEL,
+                            contents=[
+                                types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+                                prompt,
+                            ],
+                            config=types.GenerateContentConfig(response_mime_type="application/json"),
+                        )
+                        parsed = json.loads(resp.text)
+                        st.session_state["ai_parsed_order"] = parsed
+                        st.success("✅ AI 辨識完成！請確認下方資料並選擇要指派的「車號」。")
+                    except Exception as e:
+                        st.error(f"AI 辨識失敗：{e}")
+
+        if "ai_parsed_order" in st.session_state:
+            p = st.session_state["ai_parsed_order"]
+            st.divider()
+            st.markdown("##### 📝 確認辨識結果並建立訂單")
+            with st.form("ai_confirm_booking_form"):
+                a1, a2, a3 = st.columns(3)
+                p_src = p.get("source", "其他")
+                if p_src not in SOURCE_OPTIONS:
+                    p_src = "其他"
+                with a1:
+                    cf_source = st.selectbox("訂單來源", SOURCE_OPTIONS, index=SOURCE_OPTIONS.index(p_src))
+                with a2:
+                    cf_pid = st.text_input("平台訂單編號", value=str(p.get("platform_order_id", "")))
+                with a3:
+                    cf_plate = st.selectbox("指派車號 *", [v["plate"] for v in active_vehicles])
+
+                b1, b2 = st.columns(2)
+                def _safe_date(val, fallback):
+                    try: return datetime.strptime(str(val)[:10], "%Y-%m-%d").date()
+                    except Exception: return fallback
+                def _safe_time(val, fallback):
+                    try: return datetime.strptime(str(val)[:5], "%H:%M").time()
+                    except Exception: return fallback
+
+                with b1:
+                    cf_sd = st.date_input("預約取車日期", value=_safe_date(p.get("start_date"), today))
+                    cf_st = st.time_input("預約取車時間", value=_safe_time(p.get("start_time"), time(9, 0)))
+                    p_pk = p.get("pickup_store", "未指定")
+                    cf_pk_store = st.selectbox("取車地點（借出店）", STORE_OPTIONS, index=STORE_OPTIONS.index(p_pk) if p_pk in STORE_OPTIONS else 0)
+                with b2:
+                    cf_ed = st.date_input("預約還車日期", value=_safe_date(p.get("end_date"), today))
+                    cf_et = st.time_input("預約還車時間", value=_safe_time(p.get("end_time"), time(18, 0)))
+                    p_rt = p.get("return_store", "未指定")
+                    cf_rt_store = st.selectbox("還車地點（還車店）", STORE_OPTIONS, index=STORE_OPTIONS.index(p_rt) if p_rt in STORE_OPTIONS else 0)
+
+                c1, c2, c3 = st.columns(3)
+                with c1: cf_name = st.text_input("租用者姓名", value=str(p.get("customer_name", "")))
+                with c2: cf_phone = st.text_input("聯絡電話", value=fix_phone(p.get("phone", "")))
+                with c3: cf_rent = st.text_input("租金總額", value=str(p.get("total_rent", "0")))
+                cf_notes = st.text_area("備註", value=str(p.get("notes", "")))
+
+                if st.form_submit_button("💾 確認建立訂單（寫入 Google 試算表）", use_container_width=True, type="primary"):
+                    s_str = f"{cf_sd.isoformat()} {cf_st.strftime('%H:%M')}"
+                    e_str = f"{cf_ed.isoformat()} {cf_et.strftime('%H:%M')}"
+                    if e_str <= s_str:
+                        st.error("還車時間必須晚於取車時間！")
+                    elif has_conflict(bookings, cf_plate, s_str, e_str):
+                        st.error("該時段已有其他未結案訂單，請確認是否撞期！")
+                    else:
+                        new_b = {
+                            "booking_id": generate_booking_id(), "vehicle_plate": cf_plate,
+                            "start_datetime": protect_text_for_sheet(s_str),
+                            "end_datetime": protect_text_for_sheet(e_str),
+                            "accessories": "", "status": "已預約",
+                            "picked_up": "FALSE", "pickup_datetime": "", "pickup_mileage": "",
+                            "pickup_store": "" if cf_pk_store == "未指定" else cf_pk_store,
+                            "pickup_staff": "",
+                            "returned": "FALSE", "return_datetime": "", "return_mileage": "",
+                            "return_store": "" if cf_rt_store == "未指定" else cf_rt_store,
+                            "return_staff": "",
+                            "customer_id_number": "", "customer_name": cf_name.strip(),
+                            "phone": protect_phone_for_sheet(cf_phone),
+                            "rent_city": "", "rent_district": "",
+                            "location_code": cf_source if cf_source != "門市訂單" else "",
+                            "source": cf_source,
+                            "platform_order_id": cf_pid.strip(),
+                            "total_rent": cf_rent.strip(), "deposit": "0", "balance": cf_rent.strip(),
+                            "accessory_value": "", "overtime_fee": "", "fuel_fee": "", "repair_fee": "",
+                            "loss_of_use_fee": "", "depreciation_fee": "", "tax_fee": "", "accessory_damage_fee": "",
+                            "notes": cf_notes.strip(),
+                        }
+                        ok, msg = add_booking_to_sheet(new_b)
+                        if ok:
+                            del st.session_state["ai_parsed_order"]
+                            st.success(f"✅ 已成功建立訂單：{cf_plate}（{cf_source}）！")
+                            st.rerun()
+                        else:
+                            st.error(msg)
+
+    with ai_tab2:
+        st.caption("直接用中文問我目前系統裡的即時資料，例如：「明天左營有哪些車要出？」「台北現在有幾台九座？」「Klook 訂單有幾筆？」")
+        if "ai_chat_history" not in st.session_state:
+            st.session_state["ai_chat_history"] = []
+
+        for m in st.session_state["ai_chat_history"]:
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+
+        user_q = st.chat_input("請輸入問題...")
+        if user_q:
+            st.session_state["ai_chat_history"].append({"role": "user", "content": user_q})
+            with st.chat_message("user"):
+                st.markdown(user_q)
+
+            # 整理即時系統摘要提供給 Gemini
+            v_summary = [
+                f"{v['plate']}({v['model']}/{v.get('branch','總公司')}/{v['status']}/里程{v['mileage']})"
+                for v in all_vehicles
+            ]
+            b_summary = [
+                f"{b['vehicle_plate']}|{b['status']}|{b.get('source','門市訂單')}|{b['start_datetime']}~{b['end_datetime']}|借:{b['pickup_store']}|還:{b['return_store']}|客:{b['customer_name']}|租金:{b['total_rent']}|備註:{b['notes']}"
+                for b in bookings
+                if b["end_datetime"] >= (today - timedelta(days=7)).strftime("%Y-%m-%d")
+            ]
+            sys_context = (
+                f"今天日期：{today.isoformat()}（明天：{(today + timedelta(days=1)).isoformat()}）。\n"
+                f"你是一個租車營運系統的專業 AI 助理，請用繁體中文簡潔回答。\n"
+                f"【車輛清單（共 {len(all_vehicles)} 台）】\n" + "\n".join(v_summary) + "\n\n"
+                f"【近期與未來訂單清單（共 {len(b_summary)} 筆）】\n" + "\n".join(b_summary)
+            )
+            with st.chat_message("assistant"):
+                with st.spinner("思考中..."):
+                    try:
+                        resp = ai_client.models.generate_content(
+                            model=GEMINI_MODEL,
+                            contents=f"{sys_context}\n\n使用者問題：{user_q}",
+                        )
+                        ans = resp.text
+                    except Exception as e:
+                        ans = f"呼叫 AI 失敗：{e}"
+                    st.markdown(ans)
+            st.session_state["ai_chat_history"].append({"role": "assistant", "content": ans})
+
+# ==================== 頁面 7：員工管理（僅管理員） ====================
 elif is_admin and selected_menu == "🔐 員工管理":
     sf1, sf2, sf3 = st.columns([4, 1, 1])
     with sf1: st.caption("僅管理員可見（啟用中的員工會自動同步至紅單負責專員選單）")
