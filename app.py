@@ -65,7 +65,6 @@ def get_bookings():
 
 def add_booking(plate, start_dt, end_dt, status, name, phone, loc, notes):
     conn = get_db()
-    # 撞期檢查
     conflict = conn.execute("""
         SELECT * FROM bookings
         WHERE vehicle_plate = ?
@@ -111,7 +110,6 @@ if selected_model != "全部車款":
 
 bookings = get_bookings()
 
-# 狀態顏色對照表
 STATUS_COLORS = {
     "已預約": "#3b82f6",   # 藍
     "出租中": "#10b981",   # 綠
@@ -134,7 +132,7 @@ with st.sidebar:
             f_end_date = st.date_input("還車日期", value=date(selected_year, selected_month, 1))
             f_end_time = st.time_input("還車時間", value=time(18, 0))
 
-        f_loc = st.text_input("地點代碼/短標籤（如 K港、T港、長租）")
+        f_loc = st.text_input("地點代碼/短標籤（如 K港、T港、KLOOK、長租）")
         f_name = st.text_input("客戶姓名")
         f_phone = st.text_input("聯絡電話")
         f_notes = st.text_area("備註")
@@ -153,7 +151,7 @@ with st.sidebar:
                 else:
                     st.error(msg)
 
-# -------------------- 繪製整月矩陣排車表 --------------------
+# -------------------- 繪製整月矩陣排車表（連續橫條版） --------------------
 st.markdown(
     """
     <div style="margin-bottom:8px; font-size:14px;">
@@ -169,8 +167,9 @@ st.markdown(
 
 num_days = calendar.monthrange(selected_year, selected_month)[1]
 weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
+month_start_str = f"{selected_year:04d}-{selected_month:02d}-01 00:00"
+month_end_str = f"{selected_year:04d}-{selected_month:02d}-{num_days:02d} 23:59"
 
-# HTML 表格樣式
 html = """
 <style>
 .dispatch-table {
@@ -180,12 +179,13 @@ html = """
     text-align: center;
     background-color: #ffffff;
     color: #111827;
+    table-layout: fixed;
 }
 .dispatch-table th, .dispatch-table td {
     border: 1px solid #cbd5e1;
-    padding: 4px 2px;
-    min-width: 28px;
-    height: 36px;
+    padding: 0;
+    height: 38px;
+    vertical-align: middle;
 }
 .dispatch-table th.weekend {
     background-color: #fee2e2;
@@ -194,29 +194,46 @@ html = """
 .dispatch-table td.model-col {
     font-weight: bold;
     background-color: #f8fafc;
-    min-width: 85px;
+    width: 90px;
 }
 .dispatch-table td.plate-col {
     font-weight: 600;
     background-color: #f1f5f9;
-    min-width: 85px;
+    width: 90px;
 }
-.booking-chip {
-    color: white;
-    border-radius: 3px;
-    padding: 2px 1px;
+.bar-cell {
+    padding: 3px 2px !important;
+}
+.booking-bar {
+    color: #ffffff;
+    border-radius: 4px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 6px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.bar-time {
     font-size: 10px;
-    line-height: 1.2;
-    display: block;
-    margin: 1px 0;
+    font-weight: 400;
+    opacity: 0.92;
+}
+.bar-label {
+    margin: 0 auto;
+    padding: 0 4px;
 }
 </style>
 <div style="overflow-x:auto;">
 <table class="dispatch-table">
 <thead>
 <tr>
-    <th rowspan="2">車款</th>
-    <th rowspan="2">車號</th>
+    <th rowspan="2" style="width:90px;">車款</th>
+    <th rowspan="2" style="width:90px;">車號</th>
 """
 
 for d in range(1, num_days + 1):
@@ -230,32 +247,67 @@ for d in range(1, num_days + 1):
     html += f'<th class="{cls}">{d}</th>'
 html += "</tr></thead><tbody>"
 
+grouped_vehicles = {}
 for v in vehicles:
-    plate = v["plate"]
-    html += f'<tr><td class="model-col">{v["model"]}</td><td class="plate-col">{plate}</td>'
-    v_bookings = [b for b in bookings if b["vehicle_plate"] == plate]
+    grouped_vehicles.setdefault(v["model"], []).append(v)
 
-    for d in range(1, num_days + 1):
-        day_start = f"{selected_year:04d}-{selected_month:02d}-{d:02d} 00:00"
-        day_end = f"{selected_year:04d}-{selected_month:02d}-{d:02d} 23:59"
-        day_hits = [
-            b for b in v_bookings
-            if not (b["end_datetime"] < day_start or b["start_datetime"] > day_end)
+for model_name, v_list in grouped_vehicles.items():
+    rowspan = len(v_list)
+    for idx, v in enumerate(v_list):
+        plate = v["plate"]
+        html += "<tr>"
+        if idx == 0:
+            html += f'<td class="model-col" rowspan="{rowspan}">{model_name}</td>'
+        html += f'<td class="plate-col">{plate}</td>'
+
+        v_bookings = [
+            b for b in bookings
+            if b["vehicle_plate"] == plate
+            and not (b["end_datetime"] < month_start_str or b["start_datetime"] > month_end_str)
         ]
-        cell_content = ""
-        for b in day_hits:
-            color = STATUS_COLORS.get(b["status"], "#64748b")
-            label = b["location_code"] or b["status"]
-            # 若當天是起租或還車日，顯示時間
-            time_tag = ""
-            if b["start_datetime"].startswith(f"{selected_year:04d}-{selected_month:02d}-{d:02d}"):
-                time_tag = b["start_datetime"][11:16]
-            elif b["end_datetime"].startswith(f"{selected_year:04d}-{selected_month:02d}-{d:02d}"):
-                time_tag = b["end_datetime"][11:16]
-            text = f"{label}<br>{time_tag}" if time_tag else label
-            cell_content += f'<span class="booking-chip" style="background:{color};" title="{b["status"]}｜{b["customer_name"]}｜{b["start_datetime"]} ~ {b["end_datetime"]}">{text}</span>'
-        html += f"<td>{cell_content}</td>"
-    html += "</tr>"
+        v_bookings.sort(key=lambda x: x["start_datetime"])
+
+        day = 1
+        while day <= num_days:
+            day_start = f"{selected_year:04d}-{selected_month:02d}-{day:02d} 00:00"
+            day_end = f"{selected_year:04d}-{selected_month:02d}-{day:02d} 23:59"
+
+            hit = None
+            for b in v_bookings:
+                if not (b["end_datetime"] < day_start or b["start_datetime"] > day_end):
+                    hit = b
+                    break
+
+            if hit:
+                s_date = datetime.strptime(hit["start_datetime"][:10], "%Y-%m-%d").date()
+                e_date = datetime.strptime(hit["end_datetime"][:10], "%Y-%m-%d").date()
+                month_first = date(selected_year, selected_month, 1)
+                month_last = date(selected_year, selected_month, num_days)
+
+                end_d = min(e_date, month_last).day
+                span = max(1, end_d - day + 1)
+
+                color = STATUS_COLORS.get(hit["status"], "#64748b")
+                label = hit["location_code"] or hit["status"]
+                start_time_str = hit["start_datetime"][11:16] if s_date >= month_first else ""
+                end_time_str = hit["end_datetime"][11:16] if e_date <= month_last else ""
+
+                tooltip = f"{hit['status']}｜{hit['customer_name'] or '-'}｜{hit['start_datetime']} ~ {hit['end_datetime']}｜{hit['notes'] or ''}"
+
+                html += (
+                    f'<td class="bar-cell" colspan="{span}">'
+                    f'<div class="booking-bar" style="background:{color};" title="{tooltip}">'
+                    f'<span class="bar-time">{start_time_str}</span>'
+                    f'<span class="bar-label">{label}</span>'
+                    f'<span class="bar-time">{end_time_str}</span>'
+                    f'</div></td>'
+                )
+                day += span
+            else:
+                html += "<td></td>"
+                day += 1
+
+        html += "</tr>"
 
 html += "</tbody></table></div>"
 st.markdown(html, unsafe_allow_html=True)
