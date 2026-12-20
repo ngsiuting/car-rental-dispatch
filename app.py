@@ -454,13 +454,39 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# -------------------- 單筆訂單編輯 / 刪除表單元件 --------------------
-def render_booking_editor(b, active_vehicles, key_prefix="edit"):
+# -------------------- 單筆訂單編輯 / 刪除元件（已連動客戶管理） --------------------
+def render_booking_editor(b, active_vehicles, all_customers, key_prefix="edit"):
     plate_options = [v["plate"] for v in active_vehicles]
     if b["vehicle_plate"] not in plate_options:
         plate_options.append(b["vehicle_plate"])
 
-    with st.form(f"{key_prefix}_form_{b['id']}"):
+    # 建立既有客戶下拉清單
+    customer_options = ["— 維持目前 / 手動輸入 —"]
+    customer_lookup = {}
+    default_cust_idx = 0
+    for idx, c in enumerate(all_customers, start=1):
+        label = f"{c['name']}（{c['phone'] or c['id_number'] or '無電話'}）"
+        customer_options.append(label)
+        customer_lookup[label] = c
+        if b["customer_name"] and c["name"] == b["customer_name"] and (not b["phone"] or c["phone"] == b["phone"]):
+            default_cust_idx = idx
+
+    with st.container(border=True):
+        selected_cust_label = st.selectbox(
+            "選擇既有客戶（選取後自動帶入姓名與電話）",
+            customer_options,
+            index=default_cust_idx,
+            key=f"{key_prefix}_cust_sel_{b['id']}",
+        )
+
+        if selected_cust_label != "— 維持目前 / 手動輸入 —":
+            picked = customer_lookup[selected_cust_label]
+            default_name = picked["name"]
+            default_phone = picked["phone"]
+        else:
+            default_name = b["customer_name"] or ""
+            default_phone = b["phone"] or ""
+
         ec1, ec2 = st.columns(2)
         s_dt_obj = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
         e_dt_obj = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
@@ -482,18 +508,18 @@ def render_booking_editor(b, active_vehicles, key_prefix="edit"):
             e_start_time = st.time_input("取車時間", value=s_dt_obj.time(), key=f"{key_prefix}_est_{b['id']}")
         with ec2:
             e_loc = st.text_input("地點代碼/短標籤", value=b["location_code"] or "", key=f"{key_prefix}_el_{b['id']}")
-            e_name = st.text_input("客戶姓名", value=b["customer_name"] or "", key=f"{key_prefix}_en_{b['id']}")
+            e_name = st.text_input("客戶姓名", value=default_name, key=f"{key_prefix}_en_{b['id']}_{selected_cust_label}")
             e_end_date = st.date_input("還車日期", value=e_dt_obj.date(), key=f"{key_prefix}_eed_{b['id']}")
             e_end_time = st.time_input("還車時間", value=e_dt_obj.time(), key=f"{key_prefix}_eet_{b['id']}")
 
-        e_phone = st.text_input("聯絡電話", value=b["phone"] or "", key=f"{key_prefix}_eph_{b['id']}")
+        e_phone = st.text_input("聯絡電話", value=default_phone, key=f"{key_prefix}_eph_{b['id']}_{selected_cust_label}")
         e_notes = st.text_area("備註", value=b["notes"] or "", key=f"{key_prefix}_eno_{b['id']}")
 
         btn_col1, btn_col2 = st.columns([1, 1])
         with btn_col1:
-            save_clicked = st.form_submit_button("💾 儲存修改", use_container_width=True)
+            save_clicked = st.button("💾 儲存修改", use_container_width=True, key=f"{key_prefix}_save_{b['id']}")
         with btn_col2:
-            del_clicked = st.form_submit_button("🗑️ 刪除此筆訂單", use_container_width=True)
+            del_clicked = st.button("🗑️ 刪除此筆訂單", use_container_width=True, key=f"{key_prefix}_del_{b['id']}")
 
         if save_clicked:
             new_start = f"{e_start_date.isoformat()} {e_start_time.strftime('%H:%M')}"
@@ -937,7 +963,7 @@ with tab_schedule:
                         del st.query_params["booking_id"]
                         st.rerun()
 
-                render_booking_editor(selected_b, active_vehicles, key_prefix="clicked")
+                render_booking_editor(selected_b, active_vehicles, all_customers, key_prefix="clicked")
 
 with tab_list:
     st.subheader(f"📋 區間訂單明細（{start_date.strftime('%Y/%m/%d')} ～ {end_date.strftime('%Y/%m/%d')}）")
@@ -958,7 +984,7 @@ with tab_list:
             with st.expander(
                 f"【{b['status']}】{b['vehicle_plate']} ｜ {b['start_datetime']} ~ {b['end_datetime']} ｜ {b['location_code'] or '無標籤'}"
             ):
-                render_booking_editor(b, active_vehicles, key_prefix="tab")
+                render_booking_editor(b, active_vehicles, all_customers, key_prefix="tab")
 
 with tab_vehicles:
     vh_col1, vh_col2, vh_col3 = st.columns([4, 1, 1])
