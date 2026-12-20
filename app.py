@@ -82,6 +82,28 @@ def add_booking(plate, start_dt, end_dt, status, name, phone, loc, notes):
     conn.close()
     return True, "新增成功！"
 
+def update_booking(booking_id, plate, start_dt, end_dt, status, name, phone, loc, notes):
+    conn = get_db()
+    conflict = conn.execute("""
+        SELECT * FROM bookings
+        WHERE vehicle_plate = ?
+          AND id != ?
+          AND NOT (end_datetime <= ? OR start_datetime >= ?)
+    """, (plate, booking_id, start_dt, end_dt)).fetchone()
+    if conflict:
+        conn.close()
+        return False, "更新失敗：該時段與其他訂單撞期！"
+
+    conn.execute("""
+        UPDATE bookings
+        SET vehicle_plate = ?, start_datetime = ?, end_datetime = ?, status = ?,
+            customer_name = ?, phone = ?, location_code = ?, notes = ?
+        WHERE id = ?
+    """, (plate, start_dt, end_dt, status, name, phone, loc, notes, booking_id))
+    conn.commit()
+    conn.close()
+    return True, "已更新訂單！"
+
 def delete_booking(booking_id):
     conn = get_db()
     conn.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
@@ -100,16 +122,15 @@ with col_y:
 with col_m:
     selected_month = st.selectbox("月份", list(range(1, 13)), index=today.month - 1)
 
-vehicles = get_vehicles()
-models = ["全部車款"] + sorted(list(set(v["model"] for v in vehicles)))
+all_vehicles = get_vehicles()
+models = ["全部車款"] + sorted(list(set(v["model"] for v in all_vehicles)))
 with col_filter:
     selected_model = st.selectbox("篩選車款", models)
 
-if selected_model != "全部車款":
-    vehicles = [v for v in vehicles if v["model"] == selected_model]
-
+vehicles = all_vehicles if selected_model == "全部車款" else [v for v in all_vehicles if v["model"] == selected_model]
 bookings = get_bookings()
 
+STATUS_OPTIONS = ["已預約", "出租中", "維修中"]
 STATUS_COLORS = {
     "已預約": "#3b82f6",   # 藍
     "出租中": "#10b981",   # 綠
@@ -120,9 +141,9 @@ STATUS_COLORS = {
 with st.sidebar:
     st.header("➕ 新增排車 / 預約")
     with st.form("add_booking_form", clear_on_submit=True):
-        plate_options = [v["plate"] for v in get_vehicles()]
+        plate_options = [v["plate"] for v in all_vehicles]
         f_plate = st.selectbox("選擇車號", plate_options)
-        f_status = st.selectbox("狀態", ["已預約", "出租中", "維修中"])
+        f_status = st.selectbox("狀態", STATUS_OPTIONS)
 
         c1, c2 = st.columns(2)
         with c1:
@@ -137,200 +158,4 @@ with st.sidebar:
         f_phone = st.text_input("聯絡電話")
         f_notes = st.text_area("備註")
 
-        submitted = st.form_submit_button("儲存排車單", use_container_width=True)
-        if submitted:
-            start_dt_str = f"{f_start_date.isoformat()} {f_start_time.strftime('%H:%M')}"
-            end_dt_str = f"{f_end_date.isoformat()} {f_end_time.strftime('%H:%M')}"
-            if end_dt_str <= start_dt_str:
-                st.error("還車時間必須晚於取車時間！")
-            else:
-                ok, msg = add_booking(f_plate, start_dt_str, end_dt_str, f_status, f_name, f_phone, f_loc, f_notes)
-                if ok:
-                    st.success(msg)
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-# -------------------- 繪製整月矩陣排車表（同日交接不擠壓版） --------------------
-st.markdown(
-    """
-    <div style="margin-bottom:8px; font-size:14px;">
-        <span style="display:inline-block;width:12px;height:12px;background:#3b82f6;border-radius:2px;margin-right:4px;"></span>已預約
-        &nbsp;&nbsp;
-        <span style="display:inline-block;width:12px;height:12px;background:#10b981;border-radius:2px;margin-right:4px;"></span>出租中
-        &nbsp;&nbsp;
-        <span style="display:inline-block;width:12px;height:12px;background:#ef4444;border-radius:2px;margin-right:4px;"></span>維修中
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-num_days = calendar.monthrange(selected_year, selected_month)[1]
-weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
-
-month_start_dt = datetime(selected_year, selected_month, 1, 0, 0)
-month_end_dt = datetime(selected_year, selected_month, num_days, 23, 59)
-total_month_minutes = num_days * 24 * 60
-
-html = f"""
-<style>
-.dispatch-table {{
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    text-align: center;
-    background-color: #ffffff;
-    color: #111827;
-    table-layout: fixed;
-}}
-.dispatch-table th, .dispatch-table td {{
-    border: 1px solid #cbd5e1;
-    padding: 0;
-    height: 38px;
-    vertical-align: middle;
-}}
-.dispatch-table th.weekend {{
-    background-color: #fee2e2;
-    color: #b91c1c;
-}}
-.dispatch-table td.model-col {{
-    font-weight: bold;
-    background-color: #f8fafc;
-    width: 90px;
-}}
-.dispatch-table td.plate-col {{
-    font-weight: 600;
-    background-color: #f1f5f9;
-    width: 90px;
-}}
-.timeline-cell {{
-    position: relative;
-    padding: 0 !important;
-    height: 40px;
-}}
-.timeline-bg {{
-    display: flex;
-    width: 100%;
-    height: 100%;
-}}
-.timeline-day-bg {{
-    flex: 1;
-    border-right: 1px solid #e2e8f0;
-    height: 100%;
-    box-sizing: border-box;
-}}
-.timeline-day-bg:last-child {{
-    border-right: none;
-}}
-.timeline-day-bg.weekend-bg {{
-    background-color: #fff1f2;
-}}
-.booking-bar {{
-    position: absolute;
-    top: 5px;
-    height: 30px;
-    color: #ffffff;
-    border-radius: 4px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 5px;
-    font-size: 11px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    box-sizing: border-box;
-    border: 1px solid rgba(255, 255, 255, 0.7);
-    z-index: 2;
-}}
-.bar-time {{
-    font-size: 10px;
-    font-weight: 400;
-    opacity: 0.92;
-}}
-.bar-label {{
-    margin: 0 auto;
-    padding: 0 3px;
-}}
-</style>
-<div style="overflow-x:auto;">
-<table class="dispatch-table">
-<thead>
-<tr>
-    <th rowspan="2" style="width:90px;">車款</th>
-    <th rowspan="2" style="width:90px;">車號</th>
-"""
-
-for d in range(1, num_days + 1):
-    wd = date(selected_year, selected_month, d).weekday()
-    cls = "weekend" if wd >= 5 else ""
-    html += f'<th class="{cls}">{weekday_map[wd]}</th>'
-html += "</tr><tr>"
-for d in range(1, num_days + 1):
-    wd = date(selected_year, selected_month, d).weekday()
-    cls = "weekend" if wd >= 5 else ""
-    html += f'<th class="{cls}">{d}</th>'
-html += "</tr></thead><tbody>"
-
-grouped_vehicles = {}
-for v in vehicles:
-    grouped_vehicles.setdefault(v["model"], []).append(v)
-
-# 先準備背景格子 HTML（每台車共用）
-bg_cells_html = '<div class="timeline-bg">'
-for d in range(1, num_days + 1):
-    wd = date(selected_year, selected_month, d).weekday()
-    cls = "timeline-day-bg weekend-bg" if wd >= 5 else "timeline-day-bg"
-    bg_cells_html += f'<div class="{cls}"></div>'
-bg_cells_html += '</div>'
-
-for model_name, v_list in grouped_vehicles.items():
-    rowspan = len(v_list)
-    for idx, v in enumerate(v_list):
-        plate = v["plate"]
-        html += "<tr>"
-        if idx == 0:
-            html += f'<td class="model-col" rowspan="{rowspan}">{model_name}</td>'
-        html += f'<td class="plate-col">{plate}</td>'
-
-        # 找出這台車在本月份有交集的訂單
-        v_bookings = []
-        for b in bookings:
-            if b["vehicle_plate"] != plate:
-                continue
-            s_dt = datetime.strptime(b["start_datetime"], "%Y-%m-%d %H:%M")
-            e_dt = datetime.strptime(b["end_datetime"], "%Y-%m-%d %H:%M")
-            if e_dt > month_start_dt and s_dt < month_end_dt:
-                v_bookings.append((s_dt, e_dt, b))
-
-        bars_html = ""
-        for s_dt, e_dt, b in v_bookings:
-            # 截斷到本月份邊界
-            clamped_start = max(s_dt, month_start_dt)
-            clamped_end = min(e_dt, month_end_dt)
-
-            start_min = (clamped_start - month_start_dt).total_seconds() / 60.0
-            end_min = (clamped_end - month_start_dt).total_seconds() / 60.0
-
-            left_pct = (start_min / total_month_minutes) * 100.0
-            width_pct = max(((end_min - start_min) / total_month_minutes) * 100.0, 0.8)
-
-            color = STATUS_COLORS.get(b["status"], "#64748b")
-            label = b["location_code"] or b["status"]
-            start_time_str = b["start_datetime"][11:16] if s_dt >= month_start_dt else ""
-            end_time_str = b["end_datetime"][11:16] if e_dt <= month_end_dt else ""
-            tooltip = f"{b['status']}｜{b['customer_name'] or '-'}｜{b['start_datetime']} ~ {b['end_datetime']}｜{b['notes'] or ''}"
-
-            bars_html += (
-                f'<div class="booking-bar" style="left:{left_pct:.3f}%; width:{width_pct:.3f}%; background:{color};" title="{tooltip}">'
-                f'<span class="bar-time">{start_time_str}</span>'
-                f'<span class="bar-label">{label}</span>'
-                f'<span class="bar-time">{end_time_str}</span>'
-                f'</div>'
-            )
-
-        html += f'<td class="timeline-cell" colspan="{num_days}">{bg_cells_html}{bars_html}</td>'
-        html += "</tr>"
-
-html += "</tbody></table></div>"
+        submitted = st.form_submit_button("儲存排車單", use_container_
