@@ -14,7 +14,7 @@ GAS_URL = "https://script.google.com/macros/s/AKfycbyKTgLqL-0c2zaaRSGncwBzYttPWZ
 
 # -------------------- 紅單系統設定 --------------------
 TICKET_SHEET_NAME = "罰單轉責管理總表"
-TICKET_STAFF_LIST = ["Sam", "Pocky", "溫溫", "Jerry", "Sue", "紹謙"]
+TICKET_STAFF_LIST = ["Sam", "Pocky", "溫溫", "Jerry", "Sue", "紹謙"]  # 備用名單（staff 表有資料時會自動覆蓋）
 BRANCH_LIST = ["左營門市", "板橋門市"]
 RED_TICKET_OPTS = ["目前在燕巢", "左營已收到", "板橋已收到"]
 TICKET_STATUS_OPTS = [
@@ -489,7 +489,7 @@ def load_ticket_data():
                 df[col] = ""
     return df
 
-def render_ticket_card(row, sheet, section_prefix, all_customers):
+def render_ticket_card(row, sheet, section_prefix, all_customers, staff_opts):
     r = int(row["row_idx"])
     pickup_time = row["左營取單時間"] if row["左營取單時間"] else "尚未記錄"
     raw_due = str(row["到案日"]).strip()
@@ -523,8 +523,14 @@ def render_ticket_card(row, sheet, section_prefix, all_customers):
                 st.error(f"⚠️ **紅單即將到期（剩餘 {days_left} 天）！**（到案日：{raw_due}），請於兩週內優先處理！")
 
         col_s, col_a, col_b, col_c = st.columns(4)
-        curr_staff = row["負責專員"] if row["負責專員"] in TICKET_STAFF_LIST else TICKET_STAFF_LIST[0]
-        new_staff = col_s.selectbox("負責專員（可改派）", TICKET_STAFF_LIST, index=TICKET_STAFF_LIST.index(curr_staff), key=f"{section_prefix}_staff_{r}")
+        # 動態專員選單（保留舊紅單已離職專員防呆）
+        card_staff_opts = list(staff_opts)
+        raw_staff = str(row["負責專員"]).strip()
+        if raw_staff and raw_staff not in card_staff_opts:
+            card_staff_opts.append(raw_staff)
+        curr_staff = raw_staff if raw_staff in card_staff_opts else card_staff_opts[0]
+        new_staff = col_s.selectbox("負責專員（可改派）", card_staff_opts, index=card_staff_opts.index(curr_staff), key=f"{section_prefix}_staff_{r}")
+
         curr_red = row["是否收到紅單"] if row["是否收到紅單"] in RED_TICKET_OPTS else "目前在燕巢"
         new_red = col_a.selectbox("是否收到紅單", RED_TICKET_OPTS, index=RED_TICKET_OPTS.index(curr_red), key=f"{section_prefix}_red_{r}")
         curr_status = row["目前進度"] if row["目前進度"] in TICKET_STATUS_OPTS else "處理中"
@@ -1171,11 +1177,14 @@ def render_customer_editor(c, key_prefix="cedit"):
         else:
             st.error(msg)
 
-# -------------------- 讀取主系統資料 --------------------
+# -------------------- 讀取主系統資料（紅單專員動態連動 staff 表） --------------------
 all_vehicles = get_vehicles()
 active_vehicles = [v for v in all_vehicles if v["status"] != "停用報廢"]
 all_customers = get_customers()
 bookings = get_bookings()
+all_staff = get_staff()
+active_staff_names = [s["name"] for s in all_staff if s["active"]]
+TICKET_STAFF_LIST = active_staff_names if active_staff_names else TICKET_STAFF_LIST
 today = date.today()
 
 # -------------------- 左側邊欄選單 --------------------
@@ -1394,11 +1403,11 @@ elif selected_menu == "👥 客戶管理":
         with st.expander(f"👤 {c['name']} ｜ {c['id_number']} ｜ 📞 {c['phone'] or '-'} ｜ 📍 {full_addr}"):
             render_customer_editor(c, key_prefix="cedit")
 
-# ==================== 頁面 5：罰單轉責管理（整合紅單系統） ====================
+# ==================== 頁面 5：罰單轉責管理（專員動態連動 staff 表） ====================
 elif selected_menu == "🚨 罰單轉責管理":
     tc1, tc2 = st.columns([4, 1])
     with tc1:
-        st.caption(f"即時連動 Google 試算表 `{TICKET_SHEET_NAME}`（轉責時已自動連動客戶資料庫）")
+        st.caption(f"即時連動 `{TICKET_SHEET_NAME}`（專員連動員工管理；轉責連動客戶資料庫）")
     with tc2:
         if st.button("🔄 重新整理紅單", use_container_width=True, key="refresh_tickets"):
             st.rerun()
@@ -1470,7 +1479,7 @@ elif selected_menu == "🚨 罰單轉責管理":
                             st.rerun()
             st.write(f"目前共有 **{len(zuoying_df)}** 張左營處理中")
             for _, row in zuoying_df.iterrows():
-                render_ticket_card(row, t_sheet, "zy", all_customers)
+                render_ticket_card(row, t_sheet, "zy", all_customers, TICKET_STAFF_LIST)
 
         with t3:
             banqiao_df = t_df[
@@ -1480,7 +1489,7 @@ elif selected_menu == "🚨 罰單轉責管理":
             ]
             st.write(f"目前共有 **{len(banqiao_df)}** 張板橋處理中案件")
             for _, row in banqiao_df.iterrows():
-                render_ticket_card(row, t_sheet, "bq", all_customers)
+                render_ticket_card(row, t_sheet, "bq", all_customers, TICKET_STAFF_LIST)
 
         with t4:
             done_df = t_df[t_df["目前進度"] == "已處理"]
@@ -1493,13 +1502,13 @@ elif selected_menu == "🚨 罰單轉責管理":
 # ==================== 頁面 6：員工管理（僅管理員） ====================
 elif is_admin and selected_menu == "🔐 員工管理":
     sf1, sf2, sf3 = st.columns([4, 1, 1])
-    with sf1: st.caption("僅管理員可見")
+    with sf1: st.caption("僅管理員可見（啟用中的員工會自動同步至紅單負責專員選單）")
     with sf2:
         if st.button("🔄 重新整理", use_container_width=True, key="refresh_staff"):
             get_staff.clear(); st.rerun()
     with sf3:
         if st.button("➕ 新增員工", use_container_width=True, type="primary"): open_add_staff_dialog()
-    for s in get_staff():
+    for s in all_staff:
         st_badge = "🟢 啟用中" if s["active"] else "⚪ 已停用"
         with st.expander(f"{st_badge} ｜ {s['name']}（{s['username']}）｜ {s['role']} ｜ {s['store'] or '未指定據點'}"):
             with st.form(f"edit_staff_{s['username']}"):
