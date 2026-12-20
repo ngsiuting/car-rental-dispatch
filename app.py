@@ -35,7 +35,35 @@ def format_company_option(name):
     tax_id = COMPANY_MAP.get(name, "")
     return f"{name}（{tax_id}）" if tax_id else name
 
-# -------------------- Google Sheets 車輛讀寫函式 --------------------
+# -------------------- 台灣縣市與鄉鎮市區連動資料 --------------------
+TAIWAN_DISTRICTS = {
+    "未指定": ["未指定"],
+    "臺北市": ["中正區", "大同區", "中山區", "松山區", "大安區", "萬華區", "信義區", "士林區", "北投區", "內湖區", "南港區", "文山區"],
+    "新北市": ["板橋區", "三重區", "中和區", "永和區", "新莊區", "新店區", "樹林區", "鶯歌區", "三峽區", "淡水區", "汐止區", "瑞芳區", "土城區", "蘆洲區", "五股區", "泰山區", "林口區", "深坑區", "石碇區", "坪林區", "三芝區", "石門區", "八里區", "平溪區", "雙溪區", "貢寮區", "金山區", "萬里區", "烏來區"],
+    "桃園市": ["桃園區", "中壢區", "平鎮區", "八德區", "楊梅區", "蘆竹區", "大溪區", "龍潭區", "龜山區", "大園區", "觀音區", "新屋區", "復興區"],
+    "臺中市": ["中區", "東區", "南區", "西區", "北區", "北屯區", "西屯區", "南屯區", "太平區", "大里區", "霧峰區", "烏日區", "豐原區", "后里區", "石岡區", "東勢區", "和平區", "新社區", "潭子區", "大雅區", "神岡區", "大肚區", "沙鹿區", "龍井區", "梧棲區", "清水區", "大甲區", "外埔區", "大安區"],
+    "臺南市": ["中西區", "東區", "南區", "北區", "安平區", "安南區", "永康區", "歸仁區", "新化區", "左鎮區", "玉井區", "楠西區", "南化區", "仁德區", "關廟區", "龍崎區", "官田區", "麻豆區", "佳里區", "西港區", "七股區", "將軍區", "學甲區", "北門區", "新營區", "後壁區", "白河區", "東山區", "六甲區", "下營區", "柳營區", "鹽水區", "善化區", "大內區", "山上區", "新市區", "安定區"],
+    "高雄市": ["新興區", "前金區", "苓雅區", "鹽埕區", "鼓山區", "旗津區", "前鎮區", "三民區", "楠梓區", "小港區", "左營區", "仁武區", "大社區", "岡山區", "路竹區", "阿蓮區", "田寮區", "燕巢區", "橋頭區", "梓官區", "彌陀區", "永安區", "湖內區", "鳳山區", "大寮區", "林園區", "鳥松區", "大樹區", "旗山區", "美濃區", "六龜區", "內門區", "杉林區", "甲仙區", "桃源區", "那瑪夏區", "茂林區", "茄萣區"],
+    "基隆市": ["仁愛區", "信義區", "中正區", "中山區", "安樂區", "暖暖區", "七堵區"],
+    "新竹市": ["東區", "北區", "香山區"],
+    "嘉義市": ["東區", "西區"],
+    "新竹縣": ["竹北市", "竹東鎮", "新埔鎮", "關西鎮", "湖口鄉", "新豐鄉", "芎林鄉", "橫山鄉", "北埔鄉", "寶山鄉", "峨眉鄉", "尖石鄉", "五峰鄉"],
+    "苗栗縣": ["苗栗市", "頭份市", "竹南鎮", "後龍鎮", "通霄鎮", "苑裡鎮", "卓蘭鎮", "造橋鄉", "西湖鄉", "頭屋鄉", "公館鄉", "銅鑼鄉", "三義鄉", "大湖鄉", "獅潭鄉", "三灣鄉", "南庄鄉", "泰安鄉"],
+    "彰化縣": ["彰化市", "員林市", "和美鎮", "鹿港鎮", "溪湖鎮", "二林鎮", "田中鎮", "北斗鎮", "花壇鄉", "芬園鄉", "大村鄉", "永靖鄉", "伸港鄉", "線西鄉", "福興鄉", "秀水鄉", "埔心鄉", "埔鹽鄉", "大城鄉", "芳苑鄉", "竹塘鄉", "社頭鄉", "二水鄉", "田尾鄉", "埤頭鄉", "溪州鄉"],
+    "南投縣": ["南投市", "埔里鎮", "草屯鎮", "竹山鎮", "集集鎮", "名間鄉", "鹿谷鄉", "中寮鄉", "魚池鄉", "國姓鄉", "水里鄉", "信義鄉", "仁愛鄉"],
+    "雲林縣": ["斗六市", "斗南鎮", "虎尾鎮", "西螺鎮", "土庫鎮", "北港鎮", "古坑鄉", "大埤鄉", "莿桐鄉", "林內鄉", "二崙鄉", "崙背鄉", "麥寮鄉", "東勢鄉", "褒忠鄉", "臺西鄉", "元長鄉", "四湖鄉", "口湖鄉", "水林鄉"],
+    "嘉義縣": ["太保市", "朴子市", "布袋鎮", "大林鎮", "民雄鄉", "溪口鄉", "新港鄉", "六腳鄉", "東石鄉", "義竹鄉", "鹿草鄉", "水上鄉", "中埔鄉", "竹崎鄉", "梅山鄉", "番路鄉", "大埔鄉", "阿里山鄉"],
+    "屏東縣": ["屏東市", "潮州鎮", "東港鎮", "恆春鎮", "萬丹鄉", "長治鄉", "麟洛鄉", "九如鄉", "里港鄉", "鹽埔鄉", "高樹鄉", "萬巒鄉", "內埔鄉", "竹田鄉", "新埤鄉", "枋寮鄉", "新園鄉", "崁頂鄉", "林邊鄉", "南州鄉", "佳冬鄉", "琉球鄉", "車城鄉", "滿州鄉", "枋山鄉", "三地門鄉", "霧臺鄉", "瑪家鄉", "泰武鄉", "來義鄉", "春日鄉", "獅子鄉", "牡丹鄉"],
+    "宜蘭縣": ["宜蘭市", "羅東鎮", "蘇澳鎮", "頭城鎮", "礁溪鄉", "壯圍鄉", "員山鄉", "冬山鄉", "五結鄉", "三星鄉", "大同鄉", "南澳鄉"],
+    "花蓮縣": ["花蓮市", "鳳林鎮", "玉里鎮", "新城鄉", "吉安鄉", "壽豐鄉", "光復鄉", "豐濱鄉", "瑞穗鄉", "富里鄉", "秀林鄉", "萬榮鄉", "卓溪鄉"],
+    "臺東縣": ["臺東市", "成功鎮", "關山鎮", "卑南鄉", "大武鄉", "太麻里鄉", "東河鄉", "長濱鄉", "鹿野鄉", "池上鄉", "綠島鄉", "延平鄉", "海端鄉", "達仁鄉", "金峰鄉", "蘭嶼鄉"],
+    "澎湖縣": ["馬公市", "湖西鄉", "白沙鄉", "西嶼鄉", "望安鄉", "七美鄉"],
+    "金門縣": ["金城鎮", "金沙鎮", "金湖鎮", "金寧鄉", "烈嶼鄉", "烏坵鄉"],
+    "連江縣": ["南竿鄉", "北竿鄉", "莒光鄉", "東引鄉"],
+}
+CITY_LIST = list(TAIWAN_DISTRICTS.keys())
+
+# -------------------- Google Sheets 通用讀寫函式 --------------------
 def fetch_sheet_data(sheet_name="vehicles"):
     try:
         resp = requests.get(GAS_URL, params={"sheet": sheet_name}, timeout=15)
@@ -43,7 +71,7 @@ def fetch_sheet_data(sheet_name="vehicles"):
             data = resp.json()
             if isinstance(data, list):
                 return data
-        st.error(f"讀取 Google 試算表失敗：{resp.text}")
+        st.error(f"讀取 Google 試算表（{sheet_name}）失敗：{resp.text}")
         return []
     except Exception as e:
         st.error(f"連線 Google 試算表時發生錯誤：{e}")
@@ -61,6 +89,7 @@ def post_sheet_action(payload):
     except Exception as e:
         return False, f"連線錯誤：{e}"
 
+# -------------------- Google Sheets 車輛讀寫 --------------------
 @st.cache_data(ttl=30)
 def get_vehicles():
     rows = fetch_sheet_data("vehicles")
@@ -89,22 +118,15 @@ def get_vehicles():
     return vehicles
 
 def add_vehicle_to_sheet(data_dict):
-    ok, msg = post_sheet_action({
-        "action": "add",
-        "sheet": "vehicles",
-        "data": data_dict,
-    })
+    ok, msg = post_sheet_action({"action": "add", "sheet": "vehicles", "data": data_dict})
     if ok:
         get_vehicles.clear()
     return ok, msg
 
 def update_vehicle_in_sheet(plate, data_dict):
     ok, msg = post_sheet_action({
-        "action": "update",
-        "sheet": "vehicles",
-        "key_field": "plate",
-        "key_value": plate,
-        "data": data_dict,
+        "action": "update", "sheet": "vehicles",
+        "key_field": "plate", "key_value": plate, "data": data_dict,
     })
     if ok:
         get_vehicles.clear()
@@ -112,13 +134,59 @@ def update_vehicle_in_sheet(plate, data_dict):
 
 def delete_vehicle_from_sheet(plate):
     ok, msg = post_sheet_action({
-        "action": "delete",
-        "sheet": "vehicles",
-        "key_field": "plate",
-        "key_value": plate,
+        "action": "delete", "sheet": "vehicles",
+        "key_field": "plate", "key_value": plate,
     })
     if ok:
         get_vehicles.clear()
+    return ok, msg
+
+# -------------------- Google Sheets 客戶讀寫 --------------------
+@st.cache_data(ttl=30)
+def get_customers():
+    rows = fetch_sheet_data("customers")
+    customers = []
+    for r in rows:
+        id_num = str(r.get("id_number", "")).strip()
+        name = str(r.get("name", "")).strip()
+        if not id_num and not name:
+            continue
+        customers.append({
+            "id_number": id_num,
+            "name": name,
+            "city": str(r.get("city", "")).strip(),
+            "district": str(r.get("district", "")).strip(),
+            "address": str(r.get("address", "")).strip(),
+            "phone": str(r.get("phone", "")).strip(),
+            "phone2": str(r.get("phone2", "")).strip(),
+            "fax": str(r.get("fax", "")).strip(),
+            "email": str(r.get("email", "")).strip(),
+            "notes": str(r.get("notes", "")).strip(),
+        })
+    return customers
+
+def add_customer_to_sheet(data_dict):
+    ok, msg = post_sheet_action({"action": "add", "sheet": "customers", "data": data_dict})
+    if ok:
+        get_customers.clear()
+    return ok, msg
+
+def update_customer_in_sheet(id_number, data_dict):
+    ok, msg = post_sheet_action({
+        "action": "update", "sheet": "customers",
+        "key_field": "id_number", "key_value": id_number, "data": data_dict,
+    })
+    if ok:
+        get_customers.clear()
+    return ok, msg
+
+def delete_customer_from_sheet(id_number):
+    ok, msg = post_sheet_action({
+        "action": "delete", "sheet": "customers",
+        "key_field": "id_number", "key_value": id_number,
+    })
+    if ok:
+        get_customers.clear()
     return ok, msg
 
 # -------------------- SQLite 訂單資料庫 --------------------
@@ -295,6 +363,54 @@ def open_add_vehicle_dialog():
                 else:
                     st.error(msg)
 
+# -------------------- 彈出視窗：新增客戶（縣市/鄉鎮區即時連動） --------------------
+@st.dialog("👥 新增客戶至 Google 試算表")
+def open_add_customer_dialog():
+    c_id = st.text_input("身分證字號 *", key="add_c_id")
+    c_name = st.text_input("姓名 *", key="add_c_name")
+
+    st.caption("地址（選取縣市後，鄉鎮市區會自動連動更新）")
+    ac1, ac2, ac3 = st.columns([1.2, 1.2, 2.6])
+    with ac1:
+        c_city = st.selectbox("縣市", CITY_LIST, key="add_c_city")
+    with ac2:
+        dist_options = TAIWAN_DISTRICTS.get(c_city, ["未指定"])
+        c_dist = st.selectbox("鄉鎮市區", dist_options, key="add_c_dist")
+    with ac3:
+        c_addr = st.text_input("詳細地址（路/街/巷/號/樓）", key="add_c_addr")
+
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        c_phone = st.text_input("聯絡電話", key="add_c_phone")
+        c_fax = st.text_input("傳真", key="add_c_fax")
+    with pc2:
+        c_phone2 = st.text_input("聯絡電話2", key="add_c_phone2")
+        c_email = st.text_input("e-Mail", key="add_c_email")
+    c_notes = st.text_area("備註", key="add_c_notes")
+
+    if st.button("💾 儲存客戶資料", use_container_width=True, type="primary", key="add_c_submit"):
+        if not c_id.strip() or not c_name.strip():
+            st.error("「身分證字號」與「姓名」為必填欄位！")
+        else:
+            new_customer = {
+                "id_number": c_id.strip().upper(),
+                "name": c_name.strip(),
+                "city": "" if c_city == "未指定" else c_city,
+                "district": "" if c_dist == "未指定" else c_dist,
+                "address": c_addr.strip(),
+                "phone": c_phone.strip(),
+                "phone2": c_phone2.strip(),
+                "fax": c_fax.strip(),
+                "email": c_email.strip(),
+                "notes": c_notes.strip(),
+            }
+            ok, msg = add_customer_to_sheet(new_customer)
+            if ok:
+                st.success(f"已新增客戶 {c_name}！")
+                st.rerun()
+            else:
+                st.error(msg)
+
 # -------------------- 唯讀顯示單台車輛訊息（不可更改） --------------------
 def render_vehicle_readonly(v):
     company_display = f"{v['company']}（{v['tax_id']}）" if v["company"] else (v["tax_id"] or "-")
@@ -449,6 +565,68 @@ def render_vehicle_editor(v, key_prefix="vedit"):
             else:
                 st.error(msg)
 
+# -------------------- 單筆客戶編輯 / 刪除元件（縣市/鄉鎮區即時連動） --------------------
+def render_customer_editor(c, key_prefix="cedit"):
+    id_num = c["id_number"]
+    cur_city = c["city"] if c["city"] in CITY_LIST else "未指定"
+    city_idx = CITY_LIST.index(cur_city)
+
+    ec1, ec2 = st.columns(2)
+    with ec1:
+        st.text_input("身分證字號（不可修改）", value=id_num, disabled=True, key=f"{key_prefix}_id_{id_num}")
+    with ec2:
+        e_name = st.text_input("姓名", value=c["name"], key=f"{key_prefix}_nm_{id_num}")
+
+    ac1, ac2, ac3 = st.columns([1.2, 1.2, 2.6])
+    with ac1:
+        e_city = st.selectbox("縣市", CITY_LIST, index=city_idx, key=f"{key_prefix}_ct_{id_num}")
+    with ac2:
+        dist_options = TAIWAN_DISTRICTS.get(e_city, ["未指定"])
+        cur_dist = c["district"] if c["district"] in dist_options else dist_options[0]
+        dist_idx = dist_options.index(cur_dist)
+        e_dist = st.selectbox("鄉鎮市區", dist_options, index=dist_idx, key=f"{key_prefix}_ds_{id_num}")
+    with ac3:
+        e_addr = st.text_input("詳細地址", value=c["address"], key=f"{key_prefix}_ad_{id_num}")
+
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        e_phone = st.text_input("聯絡電話", value=c["phone"], key=f"{key_prefix}_ph1_{id_num}")
+        e_fax = st.text_input("傳真", value=c["fax"], key=f"{key_prefix}_fx_{id_num}")
+    with pc2:
+        e_phone2 = st.text_input("聯絡電話2", value=c["phone2"], key=f"{key_prefix}_ph2_{id_num}")
+        e_email = st.text_input("e-Mail", value=c["email"], key=f"{key_prefix}_em_{id_num}")
+    e_notes = st.text_area("備註", value=c["notes"], key=f"{key_prefix}_no_{id_num}")
+
+    b1, b2 = st.columns([1, 1])
+    with b1:
+        if st.button("💾 更新客戶資料", use_container_width=True, key=f"{key_prefix}_save_{id_num}"):
+            updated_c = {
+                "id_number": id_num,
+                "name": e_name.strip(),
+                "city": "" if e_city == "未指定" else e_city,
+                "district": "" if e_dist == "未指定" else e_dist,
+                "address": e_addr.strip(),
+                "phone": e_phone.strip(),
+                "phone2": e_phone2.strip(),
+                "fax": e_fax.strip(),
+                "email": e_email.strip(),
+                "notes": e_notes.strip(),
+            }
+            ok, msg = update_customer_in_sheet(id_num, updated_c)
+            if ok:
+                st.success(f"已更新 {e_name}！")
+                st.rerun()
+            else:
+                st.error(msg)
+    with b2:
+        if st.button("🗑️ 刪除此客戶", use_container_width=True, key=f"{key_prefix}_del_{id_num}"):
+            ok, msg = delete_customer_from_sheet(id_num)
+            if ok:
+                st.success(f"已刪除 {c['name']}！")
+                st.rerun()
+            else:
+                st.error(msg)
+
 # -------------------- 介面標題與右側按鈕 --------------------
 all_vehicles = get_vehicles()
 active_vehicles = [v for v in all_vehicles if v["status"] != "停用報廢"]
@@ -483,7 +661,7 @@ vehicles = active_vehicles if selected_model == "全部車款" else [v for v in 
 bookings = get_bookings()
 
 # -------------------- 分頁切換 --------------------
-tab_schedule, tab_list, tab_vehicles = st.tabs(["📅 30天排車單", "📋 區間訂單明細", "🚘 車輛管理"])
+tab_schedule, tab_list, tab_vehicles, tab_customers = st.tabs(["📅 30天排車單", "📋 區間訂單明細", "🚘 車輛管理", "👥 客戶管理"])
 
 weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
 date_list = [start_date + timedelta(days=i) for i in range(NUM_DAYS)]
@@ -765,7 +943,7 @@ with tab_vehicles:
     with vh_col1:
         st.subheader("🚘 車輛資料庫（即時連動 Google 試算表）")
     with vh_col2:
-        if st.button("🔄 重新整理", use_container_width=True):
+        if st.button("🔄 重新整理", use_container_width=True, key="refresh_vehicles"):
             get_vehicles.clear()
             st.rerun()
     with vh_col3:
@@ -781,3 +959,39 @@ with tab_vehicles:
             summary = f"{badge} 【{v['status']}】{v['model']} ｜ {v['plate']} ｜ {company_label} ｜ {v['seats'] or '-'} ｜ 里程：{v['mileage'] or '-'}"
             with st.expander(summary):
                 render_vehicle_editor(v, key_prefix="vedit")
+
+with tab_customers:
+    cu_col1, cu_col2, cu_col3 = st.columns([4, 1, 1])
+    with cu_col1:
+        st.subheader("👥 客戶資料庫（即時連動 Google 試算表）")
+    with cu_col2:
+        if st.button("🔄 重新整理", use_container_width=True, key="refresh_customers"):
+            get_customers.clear()
+            st.rerun()
+    with cu_col3:
+        if st.button("➕ 新增客戶", use_container_width=True, type="primary"):
+            open_add_customer_dialog()
+
+    all_customers = get_customers()
+    search_kw = st.text_input("🔎 搜尋客戶（輸入姓名、身分證字號或電話）", key="search_customer_kw").strip()
+
+    filtered_customers = [
+        c for c in all_customers
+        if not search_kw or (
+            search_kw.lower() in c["name"].lower()
+            or search_kw.lower() in c["id_number"].lower()
+            or search_kw in c["phone"]
+            or search_kw in c["phone2"]
+        )
+    ]
+
+    if not all_customers:
+        st.info("試算表 `customers` 目前還沒有任何客戶資料，請點右上角「➕ 新增客戶」開始建檔！")
+    elif not filtered_customers:
+        st.warning("找不到符合搜尋條件的客戶。")
+    else:
+        for c in filtered_customers:
+            full_addr = f"{c['city']}{c['district']}{c['address']}".strip() or "未填寫地址"
+            summary = f"👤 {c['name']} ｜ {c['id_number']} ｜ 📞 {c['phone'] or '-'} ｜ 📍 {full_addr}"
+            with st.expander(summary):
+                render_customer_editor(c, key_prefix="cedit")
