@@ -1041,17 +1041,11 @@ def render_handover_panel(b, key_prefix="ho"):
 
         # -------------------- 分頁 1：拍駕照 AI 辨識 & Google Drive 內部備份 --------------------
         with ho_tab1:
-            st.caption("使用平板相機拍攝客人駕照正面（或上傳照片），AI 會自動辨識資料，並將原圖安全備份至公司 Google Drive「內部證件」資料夾。")
-            lic_mode = st.radio(
-                "選擇方式",
-                ["📷 直接用平板相機拍照", "📁 從相簿上傳照片"],
-                horizontal=True,
-                key=f"{key_prefix}_lic_mode_{bid}",
-            )
-            lic_file = (
-                st.camera_input("拍攝客人駕照正面", key=f"{key_prefix}_cam_{bid}")
-                if lic_mode == "📷 直接用平板相機拍照"
-                else st.file_uploader("上傳駕照照片（JPG/PNG）", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_up_{bid}")
+            st.caption("iPad 點擊下方按鈕後選「拍照」即可直接開啟後鏡頭拍攝高清駕照（電腦端可上傳照片），AI 會自動辨識資料並安全備份至公司 Google Drive「內部證件」資料夾。")
+            lic_file = st.file_uploader(
+                "📷 拍攝客人駕照（iPad 點擊後選「拍照」即可用後鏡頭）或上傳照片",
+                type=["jpg", "jpeg", "png", "webp"],
+                key=f"{key_prefix}_up_{bid}",
             )
 
             if lic_file:
