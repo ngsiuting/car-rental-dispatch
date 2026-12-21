@@ -7,3 +7,4 @@ docxtpl
 google-genai
 streamlit-drawable-canvas
 Pillow
+google-api-python-client
