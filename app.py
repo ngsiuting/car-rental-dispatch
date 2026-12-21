@@ -1,4 +1,4 @@
-import os
+　import os
 import json
 from datetime import datetime, date, time, timedelta
 import pandas as pd
@@ -1442,6 +1442,26 @@ if selected_menu == "🏠 今日待辦首頁":
 
     st.divider()
 
+    # -------------------- 🔔 待派車平台單（Gmail 自動抓單） --------------------
+    unassigned_bookings = [
+        b for b in bookings
+        if str(b.get("vehicle_plate", "")).strip() in ("待派車", "")
+        and b.get("status") != "已還車"
+    ]
+    if unassigned_bookings:
+        st.warning(f"🔔 目前有 **{len(unassigned_bookings)}** 筆「待派車」平台訂單（由 Gmail 自動抓入），請盡快指派車號！")
+        for b in unassigned_bookings:
+            src_lbl = b.get("source", "其他")
+            pid_lbl = f" ({b['platform_order_id']})" if b.get("platform_order_id") else ""
+            store_str = f"{b['pickup_store'] or '未指定'} → {b['return_store'] or '未指定'}"
+            card_title = (
+                f"🆕 【{src_lbl}{pid_lbl}】 {b['start_datetime']} ~ {b['end_datetime']} ｜ "
+                f"{b['customer_name'] or '-'} ｜ {store_str} ｜ 📞 {b['phone'] or '-'}"
+            )
+            with st.expander(card_title, expanded=True):
+                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="unassigned")
+        st.divider()
+
     def _toggle_prepared(b, checked):
         raw_notes = str(b.get("notes", "") or "")
         tag = "【已整理】"
@@ -1943,7 +1963,6 @@ elif selected_menu == "🤖 AI 助手":
             with st.chat_message("user"):
                 st.markdown(user_q)
 
-            # 整理即時系統摘要提供給 Gemini
             v_summary = [
                 f"{v['plate']}({v['model']}/{v.get('branch','總公司')}/{v['status']}/里程{v['mileage']})"
                 for v in all_vehicles
