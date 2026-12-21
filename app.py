@@ -1,6 +1,7 @@
 import os
 import io
 import json
+import base64
 from datetime import datetime, date, time, timedelta
 import pandas as pd
 import requests
@@ -10,8 +11,6 @@ from PIL import Image
 from streamlit_drawable_canvas import st_canvas
 from docxtpl import DocxTemplate
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 from google import genai
 from google.genai import types
 
@@ -37,32 +36,22 @@ def get_gemini_client():
         return None
     return genai.Client(api_key=api_key)
 
-@st.cache_resource
-def get_drive_service():
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    if "gcp_service_account" in st.secrets:
-        creds = Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"], scopes=scopes
-        )
-    else:
-        creds = Credentials.from_service_account_file("credentials.json", scopes=scopes)
-    return build("drive", "v3", credentials=creds)
-
 def upload_bytes_to_drive(file_bytes, filename, mime_type, parent_folder_id):
-    """上傳檔案位元組至指定 Google Drive 資料夾，回傳 (檔案ID, 檢視連結)"""
-    service = get_drive_service()
-    file_metadata = {"name": filename, "parents": [parent_folder_id]}
-    media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type, resumable=True)
-    uploaded = service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id, webViewLink",
-        supportsAllDrives=True,
-    ).execute()
-    return uploaded.get("id"), uploaded.get("webViewLink")
+    """透過 Google Apps Script 上傳檔案至 Google Drive（使用本人帳號容量，避開 Service Account 403 限制）"""
+    payload = {
+        "action": "upload_drive",
+        "folder_id": parent_folder_id,
+        "filename": filename,
+        "mime_type": mime_type or "image/jpeg",
+        "file_base64": base64.b64encode(file_bytes).decode("utf-8"),
+    }
+    resp = requests.post(GAS_URL, json=payload, timeout=30)
+    if resp.status_code != 200:
+        raise Exception(f"GAS HTTP 錯誤：{resp.status_code}")
+    result = resp.json()
+    if result.get("status") != "ok":
+        raise Exception(result.get("message", "GAS 上傳失敗"))
+    return result.get("file_id"), result.get("url")
 
 # -------------------- 紅單系統設定 --------------------
 TICKET_SHEET_NAME = "罰單轉責管理總表"
@@ -1033,7 +1022,7 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# ==================== 電子交車元件：4張證件(駕照/身分證正反面) ＋ AI辨識 ＋ Drive備份 ＋ 平板簽名板 ====================
+# ==================== 電子交車元件：4張證件(駕照/身分證正反面) ＋ AI辨識 ＋ GAS Drive備份 ＋ 平板簽名板 ====================
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
     with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 雲端備份 ＋ 平板簽名）", expanded=False):
@@ -1041,7 +1030,7 @@ def render_handover_panel(b, key_prefix="ho"):
 
         # -------------------- 分頁 1：4張證件正反面 & Google Drive 內部備份 --------------------
         with ho_tab1:
-            st.caption("iPad 點擊「Browse files」後選「拍照」即可直接開啟後鏡頭。系統會自動將已上傳的證件備份至 Google Drive「內部證件」資料夾。")
+            st.caption("iPad 點擊「Browse files」後選「拍照」即可直接開啟後鏡頭。系統會透過 GAS 將證件備份至你的 Google Drive「內部證件」資料夾。")
 
             r1c1, r1c2 = st.columns(2)
             with r1c1:
@@ -1063,7 +1052,6 @@ def render_handover_panel(b, key_prefix="ho"):
                 if id_back:
                     st.image(id_back, width=220, caption="身分證反面")
 
-            # 判斷用來做 AI 辨識的主照片（優先用駕照正面，沒有就用身分證正面）
             ai_target_file = lic_front or id_front
 
             if ai_target_file:
