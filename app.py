@@ -1,10 +1,13 @@
 import os
+import io
 import json
 from datetime import datetime, date, time, timedelta
 import pandas as pd
 import requests
 import gspread
 import streamlit as st
+from PIL import Image
+from streamlit_drawable_canvas import st_canvas
 from docxtpl import DocxTemplate
 from google.oauth2.service_account import Credentials
 from google import genai
@@ -997,6 +1000,151 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
+# ==================== 電子交車元件：拍駕照 AI 辨識 ＋ 平板手寫簽名板 ====================
+def render_handover_panel(b, key_prefix="ho"):
+    bid = b["booking_id"]
+    with st.expander("📱 無紙化電子交車（拍駕照 AI 辨識 ＋ 客人平板簽名）", expanded=False):
+        ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍駕照 AI 辨識", "✍️ 2. 客人核對與平板簽名"])
+
+        # -------------------- 分頁 1：拍駕照 AI 辨識 --------------------
+        with ho_tab1:
+            st.caption("使用平板相機直接拍攝客人駕照正面（或上傳照片），AI 會自動辨識資料並供你一鍵帶入訂單。")
+            lic_mode = st.radio(
+                "選擇方式",
+                ["📷 直接用平板相機拍照", "📁 從相簿上傳照片"],
+                horizontal=True,
+                key=f"{key_prefix}_lic_mode_{bid}",
+            )
+            lic_file = (
+                st.camera_input("拍攝客人駕照正面", key=f"{key_prefix}_cam_{bid}")
+                if lic_mode == "📷 直接用平板相機拍照"
+                else st.file_uploader("上傳駕照照片（JPG/PNG）", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_up_{bid}")
+            )
+
+            if lic_file:
+                st.image(lic_file, width=320, caption="已擷取駕照影像")
+                if st.button("🤖 AI 自動辨識駕照資料", type="primary", key=f"{key_prefix}_ai_lic_btn_{bid}"):
+                    ai_client = get_gemini_client()
+                    if not ai_client:
+                        st.error("尚未設定 `GEMINI_API_KEY`，無法使用 AI 辨識。")
+                    else:
+                        with st.spinner("Gemini AI 辨識駕照中..."):
+                            try:
+                                img_bytes = lic_file.getvalue()
+                                mime_type = getattr(lic_file, "type", None) or "image/jpeg"
+                                prompt = (
+                                    "你是台灣租車系統的證件辨識助手。請辨識這張台灣（或國際）駕照照片，嚴格只回傳 JSON 物件（不要有 markdown ``` 標記）：\n"
+                                    "{\n"
+                                    '  "name": "姓名（無則空字串）",\n'
+                                    '  "id_number": "身分證字號或居留證/護照號碼（大寫，無則空字串）",\n'
+                                    '  "birthday": "YYYY-MM-DD（民國年請換算為西元年，無則空字串）",\n'
+                                    '  "license_number": "駕照號碼/管轄編號（無則空字串）",\n'
+                                    '  "address": "完整地址（無則空字串）",\n'
+                                    '  "city": "縣市（例如臺北市、高雄市，無則空字串）",\n'
+                                    '  "district": "鄉鎮市區（無則空字串）"\n'
+                                    "}"
+                                )
+                                resp = ai_client.models.generate_content(
+                                    model=GEMINI_MODEL,
+                                    contents=[
+                                        types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+                                        prompt,
+                                    ],
+                                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                                )
+                                parsed = json.loads(resp.text)
+                                st.session_state[f"ho_lic_data_{bid}"] = parsed
+                                st.success("✅ 駕照辨識完成！請確認下方結果。")
+                            except Exception as e:
+                                st.error(f"AI 辨識失敗：{e}")
+
+            lic_data = st.session_state.get(f"ho_lic_data_{bid}")
+            if lic_data:
+                st.markdown("##### 辨識結果（確認無誤後可點選帶入）")
+                c1, c2 = st.columns(2)
+                d_name = c1.text_input("姓名", value=str(lic_data.get("name", "")), key=f"{key_prefix}_lnm_{bid}")
+                d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", "")), key=f"{key_prefix}_lid_{bid}")
+                c3, c4 = st.columns(2)
+                d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
+                d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
+
+                if st.button("📥 一鍵更新至「本筆訂單」與「客戶資料庫」", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
+                    updated_b = dict(b)
+                    updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
+                    updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
+                    updated_b["pickup_datetime"] = protect_text_for_sheet(b["pickup_datetime"])
+                    updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
+                    updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
+                    updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
+                    updated_b["phone"] = protect_phone_for_sheet(b["phone"])
+                    updated_b["customer_name"] = d_name.strip()
+                    updated_b["customer_id_number"] = d_id.strip().upper()
+                    ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
+
+                    msg_c = ""
+                    if d_id.strip():
+                        c_payload = {
+                            "id_number": d_id.strip().upper(),
+                            "name": d_name.strip(),
+                            "city": str(lic_data.get("city", "")).strip(),
+                            "district": str(lic_data.get("district", "")).strip(),
+                            "address": d_addr.strip(),
+                            "phone": protect_phone_for_sheet(b["phone"]),
+                            "phone2": "",
+                            "fax": "",
+                            "email": "",
+                            "notes": f"生日:{d_bday}" if d_bday else "",
+                        }
+                        existing = any(c["id_number"] == d_id.strip().upper() for c in get_customers())
+                        if existing:
+                            ok_c, _ = update_customer_in_sheet(d_id.strip().upper(), c_payload)
+                            msg_c = "（已更新既有客戶）" if ok_c else ""
+                        else:
+                            ok_c, _ = add_customer_to_sheet(c_payload)
+                            msg_c = "（已新增至客戶資料庫）" if ok_c else ""
+
+                    if ok_b:
+                        st.success(f"✅ 已將駕照資料寫入訂單！{msg_c}")
+                        st.rerun()
+                    else:
+                        st.error(msg_b)
+
+        # -------------------- 分頁 2：平板手寫簽名板 --------------------
+        with ho_tab2:
+            st.markdown(
+                f"**請承租人核對以下資料無誤後，於下方框格內簽名：**\n"
+                f"- 承租人：**{b['customer_name'] or '-'}**（證號：`{b['customer_id_number'] or '-'}`）\n"
+                f"- 車號：**{b['vehicle_plate']}**\n"
+                f"- 租期：**{b['start_datetime']} ～ {b['end_datetime']}**\n"
+                f"- 租金總額：**NT$ {b['total_rent'] or '0'}**（餘款：**NT$ {b['balance'] or '0'}**）"
+            )
+
+            canvas_result = st_canvas(
+                fill_color="rgba(255, 255, 255, 0)",
+                stroke_width=3,
+                stroke_color="#000000",
+                background_color="#ffffff",
+                height=180,
+                width=520,
+                drawing_mode="freedraw",
+                key=f"{key_prefix}_sig_{bid}",
+            )
+
+            sc1, sc2 = st.columns([1.2, 2])
+            if sc1.button("💾 確認並暫存簽名", type="primary", key=f"{key_prefix}_save_sig_{bid}"):
+                if canvas_result.image_data is not None:
+                    img = Image.fromarray(canvas_result.image_data.astype("uint8"), "RGBA")
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    st.session_state[f"ho_sig_bytes_{bid}"] = buf.getvalue()
+                    st.success("✅ 簽名已暫存！下一步可一鍵嵌入合約書。")
+                else:
+                    st.warning("請先在上方簽名框內簽名。")
+
+            sig_bytes = st.session_state.get(f"ho_sig_bytes_{bid}")
+            if sig_bytes:
+                sc2.image(sig_bytes, width=220, caption="已暫存的客人簽名")
+
 # -------------------- 完整訂單編輯元件 --------------------
 def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_prefix="edit"):
     bid = b["booking_id"]
@@ -1007,6 +1155,7 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
     e_dt_obj = parse_dt_safe(b["end_datetime"]) or datetime.now()
 
     with st.container(border=True):
+        render_handover_panel(b, key_prefix=f"{key_prefix}_ho")
         st.markdown("#### 🚗 車輛、來源與產品明細")
         s1, s2 = st.columns(2)
         cur_src = b.get("source", "門市訂單")
@@ -1497,7 +1646,7 @@ if selected_menu == "🏠 今日待辦首頁":
             return
         for b in items:
             icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else "⚪")
-            t_str = b[time_field][11:16] if len(b[time_field]) >= 16 else b[time_field]
+            t_str = b[time_field] if len(b[time_field]) >= 16 else b[time_field]
             store_str = b[store_field] or "未指定店點"
             src_str = b.get("source", "門市訂單")
             pid_str = f" ({b['platform_order_id']})" if b.get("platform_order_id") else ""
