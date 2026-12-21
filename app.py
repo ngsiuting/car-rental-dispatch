@@ -1306,6 +1306,14 @@ active_staff_names = [s["name"] for s in all_staff if s["active"]]
 TICKET_STAFF_LIST = active_staff_names if active_staff_names else TICKET_STAFF_LIST
 today = (datetime.utcnow() + timedelta(hours=8)).date()
 
+# 先篩選出所有「待確認 / 待派車」訂單
+pending_orders = [
+    b for b in bookings
+    if str(b.get("vehicle_plate", "")).strip() in ("待派車", "")
+    and b.get("status") != "已還車"
+]
+pending_label = f"🔔 待確認訂單 ({len(pending_orders)})" if pending_orders else "🔔 待確認訂單"
+
 # -------------------- 左側邊欄選單 --------------------
 with st.sidebar:
     st.title("🚗 租車營運系統")
@@ -1318,6 +1326,7 @@ with st.sidebar:
     st.divider()
     menu_options = [
         "🏠 今日待辦首頁",
+        pending_label,
         "📅 30天排車單",
         "📋 區間訂單明細",
         "🚘 車輛管理",
@@ -1328,7 +1337,7 @@ with st.sidebar:
     if is_admin:
         menu_options.append("🔐 員工管理")
 
-    default_menu_idx = 1 if ("plate" in st.query_params or "booking_id" in st.query_params) else 0
+    default_menu_idx = 2 if ("plate" in st.query_params or "booking_id" in st.query_params) else 0
     selected_menu = st.radio("功能選單", menu_options, index=default_menu_idx, label_visibility="collapsed")
     st.divider()
     add_clicked = st.button("➕ 新增排車", use_container_width=True, type="primary")
@@ -1442,15 +1451,10 @@ if selected_menu == "🏠 今日待辦首頁":
 
     st.divider()
 
-    # -------------------- 🔔 待派車平台單（Gmail 自動抓單） --------------------
-    unassigned_bookings = [
-        b for b in bookings
-        if str(b.get("vehicle_plate", "")).strip() in ("待派車", "")
-        and b.get("status") != "已還車"
-    ]
-    if unassigned_bookings:
-        st.warning(f"🔔 目前有 **{len(unassigned_bookings)}** 筆「待派車」平台訂單（由 Gmail 自動抓入），請盡快指派車號！")
-        for b in unassigned_bookings:
+    # -------------------- 🔔 待確認訂單（Gmail 自動抓單 / 待派車） --------------------
+    if pending_orders:
+        st.warning(f"🔔 目前有 **{len(pending_orders)}** 筆「待確認訂單」（尚未指派車號），請盡快確認並派車！")
+        for b in pending_orders:
             src_lbl = b.get("source", "其他")
             pid_lbl = f" ({b['platform_order_id']})" if b.get("platform_order_id") else ""
             store_str = f"{b['pickup_store'] or '未指定'} → {b['return_store'] or '未指定'}"
@@ -1459,7 +1463,7 @@ if selected_menu == "🏠 今日待辦首頁":
                 f"{b['customer_name'] or '-'} ｜ {store_str} ｜ 📞 {b['phone'] or '-'}"
             )
             with st.expander(card_title, expanded=True):
-                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="unassigned")
+                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="home_pending")
         st.divider()
 
     def _toggle_prepared(b, checked):
@@ -1541,6 +1545,31 @@ if selected_menu == "🏠 今日待辦首頁":
         )
     with col_m2:
         _render_daily_list(f"📥 明天要還車（{tomorrow.strftime('%Y/%m/%d')}）", tmr_returns, "end_datetime", "return_store", "home_mr")
+
+# ==================== 頁面 0.5：待確認訂單 ====================
+elif selected_menu == pending_label:
+    pc1, pc2 = st.columns([4, 1])
+    with pc1:
+        st.caption("顯示所有由 Gmail 自動抓入或尚未指派車號（車號為「待派車」或空白）的訂單")
+    with pc2:
+        if st.button("🔄 重新整理", use_container_width=True, key="refresh_pending"):
+            get_bookings.clear()
+            st.rerun()
+
+    if not pending_orders:
+        st.success("✅ 太棒了！目前沒有任何待確認訂單。")
+    else:
+        st.info(f"目前共有 **{len(pending_orders)}** 筆待確認訂單，請選好車號後按「儲存更新至 Google 試算表」。")
+        for b in pending_orders:
+            src_lbl = b.get("source", "其他")
+            pid_lbl = f" ({b['platform_order_id']})" if b.get("platform_order_id") else ""
+            store_str = f"{b['pickup_store'] or '未指定'} → {b['return_store'] or '未指定'}"
+            card_title = (
+                f"🆕 【{src_lbl}{pid_lbl}】 {b['start_datetime']} ~ {b['end_datetime']} ｜ "
+                f"{b['customer_name'] or '-'} ｜ {store_str} ｜ 📞 {b['phone'] or '-'}"
+            )
+            with st.expander(card_title, expanded=True):
+                render_booking_editor(b, active_vehicles, all_customers, bookings, key_prefix="page_pending")
 
 # ==================== 頁面 1：30天排車單 ====================
 elif selected_menu == "📅 30天排車單":
