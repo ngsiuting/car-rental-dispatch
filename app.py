@@ -10,6 +10,8 @@ from PIL import Image
 from streamlit_drawable_canvas import st_canvas
 from docxtpl import DocxTemplate
 from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 from google import genai
 from google.genai import types
 
@@ -21,6 +23,10 @@ GAS_URL = "https://script.google.com/macros/s/AKfycbyKTgLqL-0c2zaaRSGncwBzYttPWZ
 # -------------------- Google AI (Gemini) 設定 --------------------
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
+# -------------------- Google Drive 存檔設定 --------------------
+DRIVE_INTERNAL_FOLDER_ID = "1ViT3PtOPL3zYot7fAOwxEBCkTTIvxUOt"  # 租車系統_內部證件
+DRIVE_CUSTOMER_FOLDER_ID = "1pY-NpFkdriTd6Aw9tFBRVdNOKvQR4DAg"  # 租車系統_客人交車
+
 def get_gemini_client():
     api_key = ""
     if "GEMINI_API_KEY" in st.secrets:
@@ -29,7 +35,34 @@ def get_gemini_client():
         api_key = os.getenv("GEMINI_API_KEY").strip()
     if not api_key:
         return None
-    return genai.Client(api_key=api_key)
+    return genai.Client(key=api_key)
+
+@st.cache_resource
+def get_drive_service():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    if "gcp_service_account" in st.secrets:
+        creds = Credentials.from_service_account_info(
+            st.secrets["gcp_service_account"], scopes=scopes
+        )
+    else:
+        creds = Credentials.from_service_account_file("credentials.json", scopes=scopes)
+    return build("drive", "v3", credentials=creds)
+
+def upload_bytes_to_drive(file_bytes, filename, mime_type, parent_folder_id):
+    """上傳檔案位元組至指定 Google Drive 資料夾，回傳 (檔案ID, 檢視連結)"""
+    service = get_drive_service()
+    file_metadata = {"name": filename, "parents": [parent_folder_id]}
+    media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type, resumable=True)
+    uploaded = service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields="id, webViewLink",
+        supportsAllDrives=True,
+    ).execute()
+    return uploaded.get("id"), uploaded.get("webViewLink")
 
 # -------------------- 紅單系統設定 --------------------
 TICKET_SHEET_NAME = "罰單轉責管理總表"
@@ -1000,15 +1033,15 @@ def render_vehicle_readonly(v):
             st.markdown(f"**驗車里程：** {v['inspection_mileage'] or '-'}")
             st.markdown(f"**備註：** {v['notes'] or '-'}")
 
-# ==================== 電子交車元件：拍駕照 AI 辨識 ＋ 平板手寫簽名板 ====================
+# ==================== 電子交車元件：拍駕照 AI 辨識 ＋ Drive 存檔 ＋ 平板簽名板 ====================
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
-    with st.expander("📱 無紙化電子交車（拍駕照 AI 辨識 ＋ 客人平板簽名）", expanded=False):
-        ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍駕照 AI 辨識", "✍️ 2. 客人核對與平板簽名"])
+    with st.expander("📱 無紙化電子交車（拍駕照 AI 辨識 ＋ 雲端備份 ＋ 平板簽名）", expanded=False):
+        ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍駕照 AI 辨識 & 存檔", "✍️ 2. 客人核對與平板簽名"])
 
-        # -------------------- 分頁 1：拍駕照 AI 辨識 --------------------
+        # -------------------- 分頁 1：拍駕照 AI 辨識 & Google Drive 內部備份 --------------------
         with ho_tab1:
-            st.caption("使用平板相機直接拍攝客人駕照正面（或上傳照片），AI 會自動辨識資料並供你一鍵帶入訂單。")
+            st.caption("使用平板相機拍攝客人駕照正面（或上傳照片），AI 會自動辨識資料，並將原圖安全備份至公司 Google Drive「內部證件」資料夾。")
             lic_mode = st.radio(
                 "選擇方式",
                 ["📷 直接用平板相機拍照", "📁 從相簿上傳照片"],
@@ -1054,13 +1087,13 @@ def render_handover_panel(b, key_prefix="ho"):
                                 )
                                 parsed = json.loads(resp.text)
                                 st.session_state[f"ho_lic_data_{bid}"] = parsed
-                                st.success("✅ 駕照辨識完成！請確認下方結果。")
+                                st.success("✅ 駕照辨識完成！請確認下方結果並點選一鍵更新與上傳備份。")
                             except Exception as e:
                                 st.error(f"AI 辨識失敗：{e}")
 
             lic_data = st.session_state.get(f"ho_lic_data_{bid}")
             if lic_data:
-                st.markdown("##### 辨識結果（確認無誤後可點選帶入）")
+                st.markdown("##### 辨識結果（確認無誤後可點選帶入並上傳原圖）")
                 c1, c2 = st.columns(2)
                 d_name = c1.text_input("姓名", value=str(lic_data.get("name", "")), key=f"{key_prefix}_lnm_{bid}")
                 d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", "")), key=f"{key_prefix}_lid_{bid}")
@@ -1068,7 +1101,7 @@ def render_handover_panel(b, key_prefix="ho"):
                 d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
                 d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
 
-                if st.button("📥 一鍵更新至「本筆訂單」與「客戶資料庫」", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
+                if st.button("📥 一鍵更新至「本筆訂單」「客戶表」並備份駕照原圖", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
                     updated_b = dict(b)
                     updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
                     updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
@@ -1079,8 +1112,26 @@ def render_handover_panel(b, key_prefix="ho"):
                     updated_b["phone"] = protect_phone_for_sheet(b["phone"])
                     updated_b["customer_name"] = d_name.strip()
                     updated_b["customer_id_number"] = d_id.strip().upper()
+
+                    # 1. 上傳駕照原圖至 Google Drive「內部證件」資料夾
+                    drive_msg = ""
+                    if lic_file is not None:
+                        try:
+                            ext = "png" if "png" in (getattr(lic_file, "type", "") or "") else "jpg"
+                            fname = f"{b['booking_id']}_{d_name.strip()}_{d_id.strip().upper()}_駕照.{ext}"
+                            mime = getattr(lic_file, "type", None) or "image/jpeg"
+                            _, file_url = upload_bytes_to_drive(
+                                lic_file.getvalue(), fname, mime, DRIVE_INTERNAL_FOLDER_ID
+                            )
+                            updated_b["notes"] = f"{updated_b.get('notes', '')} 【駕照:{file_url}】".strip()
+                            drive_msg = "（已同步備份駕照原圖至 Google Drive 內部資料夾）"
+                        except Exception as e:
+                            drive_msg = f"（⚠️ 駕照上傳 Drive 失敗：{e}）"
+
+                    # 2. 更新 bookings 試算表
                     ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
 
+                    # 3. 同步新增/更新至 customers 表
                     msg_c = ""
                     if d_id.strip():
                         c_payload = {
@@ -1104,7 +1155,7 @@ def render_handover_panel(b, key_prefix="ho"):
                             msg_c = "（已新增至客戶資料庫）" if ok_c else ""
 
                     if ok_b:
-                        st.success(f"✅ 已將駕照資料寫入訂單！{msg_c}")
+                        st.success(f"✅ 已將駕照資料寫入訂單！{msg_c}{drive_msg}")
                         st.rerun()
                     else:
                         st.error(msg_b)
