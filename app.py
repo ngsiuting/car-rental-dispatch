@@ -35,7 +35,7 @@ def get_gemini_client():
         api_key = os.getenv("GEMINI_API_KEY").strip()
     if not api_key:
         return None
-    return genai.Client(key=api_key)
+    return genai.Client(api_key=api_key)
 
 @st.cache_resource
 def get_drive_service():
