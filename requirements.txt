@@ -8,3 +8,5 @@ google-genai
 streamlit-drawable-canvas
 Pillow
 google-api-python-client
+opencv-python-headless
+numpy
