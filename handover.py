@@ -2,7 +2,7 @@ import io
 import os
 import json
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from streamlit_drawable_canvas import st_canvas
 from google.genai import types
 from config import (
@@ -39,11 +39,49 @@ def _load_watermark_font(font_size):
     return ImageFont.load_default(), False
 
 
-def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
-    """為證件照片加上半透明斜向重複浮水印（無日期），並轉為 JPG 位元組"""
+def auto_crop_borders(img, tol=28, pad_ratio=0.02):
+    """自動裁剪照片四邊多餘的單色背景/邊框，並保留些許安全邊距"""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 100 or h < 100:
+        return img
+
+    # 取左上角像素作為背景基準色
+    bg_color = rgb.getpixel((0, 0))
+    bg = Image.new("RGB", rgb.size, bg_color)
+    diff = ImageChops.difference(rgb, bg).convert("L")
+    # 超過容忍值才視為證件本體，避免光影雜訊干擾
+    mask = diff.point(lambda p: 255 if p > tol else 0)
+    bbox = mask.getbbox()
+
+    if not bbox:
+        return img
+
+    # 防呆：如果裁完面積小於原圖 25%，代表背景太雜亂不適合自動裁，保留原圖避免誤切
+    cw = bbox[2] - bbox[0]
+    ch = bbox[3] - bbox[1]
+    if cw * ch < w * h * 0.25:
+        return img
+
+    # 往外補一點安全邊距，避免貼到證件邊緣
+    pad_x = int(cw * pad_ratio)
+    pad_y = int(ch * pad_ratio)
+    left = max(0, bbox[0] - pad_x)
+    top = max(0, bbox[1] - pad_y)
+    right = min(w, bbox[2] + pad_x)
+    bottom = min(h, bbox[3] + pad_y)
+    return img.crop((left, top, right, bottom))
+
+
+def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop=True):
+    """自動裁剪四邊 ＋ 為證件照片加上大字半透明斜向重複浮水印（無日期），並轉為 JPG 位元組"""
     img = Image.open(io.BytesIO(file_bytes))
     # 自動修正手機/iPad 拍照的方向 EXIF
     img = ImageOps.exif_transpose(img).convert("RGBA")
+
+    # 1. 自動裁剪四邊多餘背景
+    if auto_crop:
+        img = auto_crop_borders(img)
 
     w, h = img.size
     # 適度縮圖避免原圖過大上傳逾時（最長邊 1600px，證件字跡依然非常清晰）
@@ -53,11 +91,12 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
         img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
         w, h = img.size
 
-    # 建立透明浮水印圖層
+    # 2. 建立透明浮水印圖層
     txt_layer = Image.new("RGBA", (w, h), (255, 255, 255, 0))
     draw = ImageDraw.Draw(txt_layer)
 
-    font_size = max(int(min(w, h) * 0.065), 24)
+    # 字體加大（由 0.065 調整為 0.11）
+    font_size = max(int(min(w, h) * 0.11), 38)
     font, is_cjk = _load_watermark_font(font_size)
     label = watermark_text if is_cjk else "FOR RENTAL USE ONLY"
 
@@ -71,8 +110,8 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
     big_layer = Image.new("RGBA", (diag * 2, diag * 2), (255, 255, 255, 0))
     big_draw = ImageDraw.Draw(big_layer)
 
-    step_x = max(tw + int(font_size * 2.2), 200)
-    step_y = max(th + int(font_size * 3.0), 160)
+    step_x = max(tw + int(font_size * 1.4), 240)
+    step_y = max(th + int(font_size * 2.0), 200)
 
     for y in range(0, diag * 2, step_y):
         for x in range(0, diag * 2, step_x):
@@ -80,7 +119,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
                 (x, y),
                 label,
                 font=font,
-                fill=(255, 0, 0, 95),  # 半透明紅色
+                fill=(255, 0, 0, 115),  # 加深一點的半透明紅色，更醒目
             )
 
     rotated = big_layer.rotate(30, expand=False)
@@ -96,32 +135,32 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
 
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
-    with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 浮水印雲端備份 ＋ 平板簽名）", expanded=False):
+    with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 自動裁邊浮水印 ＋ 平板簽名）", expanded=False):
         ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍證件（正反面）AI 辨識 & 存檔", "✍️ 2. 客人核對與平板簽名"])
 
         # -------------------- 分頁 1：4張證件正反面 & Google Drive 內部備份 --------------------
         with ho_tab1:
-            st.caption("iPad 點擊「Browse files」後選「拍照」即可直接開啟後鏡頭。上傳 Google Drive 時會**自動加上「限租車使用」浮水印**保護客人個資。")
+            st.caption("iPad 點擊「Browse files」後選「拍照」即可直接開啟後鏡頭。上傳 Google Drive 時會**自動裁剪四邊並加上「限租車使用」大字浮水印**。")
 
             r1c1, r1c2 = st.columns(2)
             with r1c1:
                 lic_front = st.file_uploader("1️⃣ 駕照正面 *", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lf_{bid}")
                 if lic_front:
-                    st.image(lic_front, width=220, caption="駕照正面（上傳時自動加浮水印）")
+                    st.image(lic_front, width=220, caption="駕照正面（上傳時自動裁邊＋浮水印）")
             with r1c2:
                 lic_back = st.file_uploader("2️⃣ 駕照反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lb_{bid}")
                 if lic_back:
-                    st.image(lic_back, width=220, caption="駕照反面（上傳時自動加浮水印）")
+                    st.image(lic_back, width=220, caption="駕照反面（上傳時自動裁邊＋浮水印）")
 
             r2c1, r2c2 = st.columns(2)
             with r2c1:
                 id_front = st.file_uploader("3️⃣ 身分證正面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idf_{bid}")
                 if id_front:
-                    st.image(id_front, width=220, caption="身分證正面（上傳時自動加浮水印）")
+                    st.image(id_front, width=220, caption="身分證正面（上傳時自動裁邊＋浮水印）")
             with r2c2:
                 id_back = st.file_uploader("4️⃣ 身分證反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idb_{bid}")
                 if id_back:
-                    st.image(id_back, width=220, caption="身分證反面（上傳時自動加浮水印）")
+                    st.image(id_back, width=220, caption="身分證反面（上傳時自動裁邊＋浮水印）")
 
             ai_target_file = lic_front or id_front
 
@@ -168,10 +207,16 @@ def render_handover_panel(b, key_prefix="ho"):
             if lic_data or has_any_file:
                 st.divider()
                 st.markdown("##### 📝 確認資料並一鍵上傳 Google Drive 內部證件夾")
-                wm_text = st.text_input(
+                wm_col, crop_col = st.columns([2, 1])
+                wm_text = wm_col.text_input(
                     "浮水印文字",
                     value="限租車使用",
                     key=f"{key_prefix}_wm_{bid}",
+                )
+                do_auto_crop = crop_col.checkbox(
+                    "自動裁剪四邊",
+                    value=True,
+                    key=f"{key_prefix}_crop_{bid}",
                 )
                 c1, c2 = st.columns(2)
                 d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
@@ -180,7 +225,7 @@ def render_handover_panel(b, key_prefix="ho"):
                 d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
                 d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
 
-                if st.button("📥 一鍵更新訂單＆加浮水印上傳至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
+                if st.button("📥 一鍵更新訂單＆裁邊加浮水印上傳至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
                     updated_b = dict(b)
                     updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
                     updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
@@ -200,14 +245,15 @@ def render_handover_panel(b, key_prefix="ho"):
                     ]
                     uploaded_links = []
                     upload_errors = []
-                    with st.spinner("正在為證件加上浮水印並上傳至 Google Drive..."):
+                    with st.spinner("正在自動裁剪四邊、加上浮水印並上傳至 Google Drive..."):
                         for doc_label, f_obj in docs_to_upload:
                             if f_obj is not None:
                                 try:
-                                    # 加上「限租車使用」浮水印（無日期）
+                                    # 自動裁邊 ＋ 加上「限租車使用」大字浮水印（無日期）
                                     watermarked_bytes = add_rental_watermark(
                                         f_obj.getvalue(),
                                         watermark_text=wm_text.strip() or "限租車使用",
+                                        auto_crop=do_auto_crop,
                                     )
                                     fname = f"{b['booking_id']}_{d_name.strip() or '客人'}_{d_id.strip().upper()}_{doc_label}.jpg"
                                     _, file_url = upload_bytes_to_drive(
@@ -247,7 +293,7 @@ def render_handover_panel(b, key_prefix="ho"):
                     if upload_errors:
                         st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
                     elif uploaded_links:
-                        st.success(f"✅ 已成功加上「{wm_text.strip() or '限租車使用'}」浮水印，並上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
+                        st.success(f"✅ 已成功裁邊並加上「{wm_text.strip() or '限租車使用'}」浮水印，上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
                     elif ok_b:
                         st.success(f"✅ 已更新訂單資料！{msg_c}")
 
