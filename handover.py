@@ -35,14 +35,12 @@ def _safe_canvas_image(canvas_obj, width=520, height=180):
     """優先用 image_data，失敗時改用 json_data（筆畫座標）手動繪製，100% 避開 RuntimeError"""
     if canvas_obj is None:
         return None
-    # 方法 1：嘗試直接讀 image_data
     try:
         data = canvas_obj.image_data
         if data is not None:
             return Image.fromarray(data.astype("uint8"), "RGBA")
     except Exception:
         pass
-    # 方法 2：改讀 json_data（筆畫路徑）手動繪製
     try:
         jdata = canvas_obj.json_data
         if jdata and jdata.get("objects"):
@@ -125,12 +123,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
 
     for y in range(0, diag * 2, step_y):
         for x in range(0, diag * 2, step_x):
-            big_draw.text(
-                (x, y),
-                label,
-                font=font,
-                fill=(255, 0, 0, 120),
-            )
+            big_draw.text((x, y), label, font=font, fill=(255, 0, 0, 120))
 
     rotated = big_layer.rotate(30, expand=False)
     left = (rotated.width - w) // 2
@@ -144,7 +137,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
 
 
 def _prepare_clean_bytes(f_obj):
-    """將上傳照片轉為方向正確且大小適中的乾淨 JPG（專門給 AI 辨識用）"""
+    """將上傳照片轉為方向正確且大小適中的乾淨 JPG"""
     raw_img = Image.open(io.BytesIO(f_obj.getvalue()))
     raw_img = ImageOps.exif_transpose(raw_img).convert("RGB")
     w, h = raw_img.size
@@ -235,7 +228,7 @@ def generate_contract_docx(
     sig_inline = InlineImage(doc, io.BytesIO(sig_bytes), width=Mm(45)) if sig_bytes else ""
     co = co_renter or {}
     ins = insurance or {}
-    ins_type = ins.get("type", "")  # "A", "B", "C", "D" 或 ""
+    ins_type = ins.get("type", "")
     add_safe = bool(ins.get("safe", False))
     add_excess = bool(ins.get("excess", False))
 
@@ -317,10 +310,16 @@ def convert_docx_bytes_to_pdf(docx_bytes):
 
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
-    with st.expander("📱 無紙化電子交車（證件 AI 辨識 ＋ 保險/外觀/油量 ＋ 平板簽名合約書 PDF）", expanded=False):
-        ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍證件（正反面）AI 辨識 & 存檔", "✍️ 2. 保險、車況、簽名 & 生成合約書"])
+    with st.expander("📱 無紙化電子交車（4 步驟：證件 → 保險/收費 → 拍車/劃傷/油量 → 簽名/合約書）", expanded=False):
+        step1, step2, step3, step4 = st.tabs([
+            "① 拍證件 & 更新資料",
+            "② 保險 & 核對收費",
+            "③ 拍車、車傷 & 油量",
+            "④ 簽名 & 生成合約書",
+        ])
 
-        with ho_tab1:
+        # ==================== 步驟 1：拍證件、AI 辨識、更新客人資料 ====================
+        with step1:
             st.caption("iPad 點擊「Browse files」後選「拍照」即可開啟後鏡頭。可自由**手動旋轉拉正、框選裁切**，上傳時自動加上「限租車使用」浮水印。")
 
             wm_text = st.text_input("浮水印文字", value="限租車使用", key=f"{key_prefix}_wm_{bid}")
@@ -396,7 +395,7 @@ def render_handover_panel(b, key_prefix="ho"):
             lic_data = st.session_state.get(f"ho_lic_data_{bid}") or {}
 
             st.divider()
-            st.markdown("##### 📝 確認資料並更新訂單＆上傳證件")
+            st.markdown("##### 📝 確認客人資料並更新訂單＆上傳證件")
             c1, c2 = st.columns(2)
             d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
             d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
@@ -444,9 +443,9 @@ def render_handover_panel(b, key_prefix="ho"):
                 if upload_errors:
                     st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
                 elif uploaded_links:
-                    st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive 並更新訂單！")
+                    st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive 並更新訂單！請前往「② 保險 & 核對收費」。")
                 elif ok_b:
-                    st.success("✅ 已更新訂單資料！")
+                    st.success("✅ 已更新訂單資料！請前往「② 保險 & 核對收費」。")
 
                 if not upload_errors and ok_b:
                     parent_prefix = key_prefix[:-3] if key_prefix.endswith("_ho") else key_prefix
@@ -454,16 +453,8 @@ def render_handover_panel(b, key_prefix="ho"):
                         st.session_state.pop(f"{parent_prefix}_{suffix}_{bid}", None)
                     st.rerun()
 
-        # -------------------- 分頁 2：共同承租人 + 保險 + 車況/油量畫板 + 簽名 + 合約書 (Word + PDF) --------------------
-        with ho_tab2:
-            st.markdown(
-                f"**請承租人核對以下資料：**\n"
-                f"- 承租人：**{b['customer_name'] or '-'}**（證號：`{b['customer_id_number'] or '-'}`）\n"
-                f"- 車號：**{b['vehicle_plate']}**（出車里程：`{b.get('pickup_mileage') or '-'}` / 回車里程：`{b.get('return_mileage') or '-'}`）\n"
-                f"- 租期：**{b['start_datetime']} ～ {b['end_datetime']}**\n"
-                f"- 租金總額：**NT$ {b['total_rent'] or '0'}**（餘款：**NT$ {b['balance'] or '0'}**）"
-            )
-
+        # ==================== 步驟 2：保險加購、客人核對資料 & 收費確認 ====================
+        with step2:
             # 1. 共同承租人
             has_co_renter = st.checkbox("👥 新增「共同承租人」", value=False, key=f"{key_prefix}_has_co_{bid}")
             co_renter_data = {}
@@ -483,7 +474,7 @@ def render_handover_panel(b, key_prefix="ho"):
 
             st.divider()
             # 2. 保險方案選擇
-            st.markdown("##### 🛡️ 選擇保險方案")
+            st.markdown("##### 🛡️ 選擇保險方案（確認是否加購）")
             ins_choice = st.radio(
                 "保險型式",
                 [
@@ -507,8 +498,62 @@ def render_handover_panel(b, key_prefix="ho"):
             insurance_data = {"type": ins_code, "safe": add_safe, "excess": add_excess}
 
             st.divider()
-            # 3. 出車外觀狀況表（紅筆畫刮傷）
-            st.markdown("##### 🚘 出車外觀狀況表（用手指/觸控筆直接畫紅線標記刮傷）")
+            # 3. 請客人核對資料與金額
+            st.markdown("##### ✅ 請客人核對資料是否正確")
+            st.info(
+                f"**承租人：** {b['customer_name'] or '-'}（證號：`{b['customer_id_number'] or '-'}` / 電話：`{b['phone'] or '-'}`）  \n"
+                f"**租用車號：** {b['vehicle_plate']}  \n"
+                f"**租期：** {b['start_datetime']} ～ {b['end_datetime']}  \n"
+                f"**保險方案：** {ins_choice if ins_code else '未加選'}"
+                f"{' ＋ 安心保險' if add_safe else ''}{' ＋ 超額險' if add_excess else ''}  \n"
+                f"**租金總額：** NT$ {b['total_rent'] or '0'}｜**已付訂金：** NT$ {b['deposit'] or '0'}｜**應收餘款：** **NT$ {b['balance'] or '0'}**"
+            )
+
+            # 4. 收費確認
+            st.markdown("##### 💰 現場收費確認")
+            pc1, pc2 = st.columns(2)
+            pay_method = pc1.selectbox("付款方式", ["現金", "信用卡", "轉帳/匯款", "LINE Pay", "其他"], key=f"{key_prefix}_pay_method_{bid}")
+            pay_amount = pc2.text_input("本次實收金額 (NT$)", value=str(b.get("balance", "0") or "0"), key=f"{key_prefix}_pay_amt_{bid}")
+            paid_confirmed = st.checkbox("已確認核對無誤並完成收費（可繼續拍車況）", key=f"{key_prefix}_paid_ok_{bid}")
+
+            if paid_confirmed:
+                st.success(f"💰 已完成收費確認：{pay_method} **NT$ {pay_amount}**，請切換至「③ 拍車、車傷 & 油量」繼續！")
+
+        # ==================== 步驟 3：拍車子照片、劃車傷、標記油量 ====================
+        with step3:
+            if not st.session_state.get(f"{key_prefix}_paid_ok_{bid}", False):
+                st.warning("💡 提醒：尚未在「② 保險 & 核對收費」勾選完成收費確認。")
+
+            # 1. 現場拍車子照片（多張）
+            st.markdown("##### 📸 拍攝出車外觀照片（可一次選擇/拍攝多張）")
+            car_photos = st.file_uploader(
+                "上傳或拍攝車身環車照（車頭、車尾、左右側、內裝等）",
+                type=["jpg", "jpeg", "png", "webp"],
+                accept_multiple_files=True,
+                key=f"{key_prefix}_car_photos_{bid}",
+            )
+            if car_photos:
+                st.caption(f"已選取 {len(car_photos)} 張車況照片")
+                if st.button("☁️ 將車況照片備份至 Google Drive（客人交車資料夾）", use_container_width=True, key=f"{key_prefix}_up_car_photos_{bid}"):
+                    up_ok = 0
+                    up_err = []
+                    with st.spinner("上傳車況照片至 Google Drive 中..."):
+                        for idx, pf in enumerate(car_photos, start=1):
+                            try:
+                                p_bytes = _prepare_clean_bytes(pf)
+                                fname = f"{b['booking_id']}_{b['vehicle_plate']}_出車照_{idx}.jpg"
+                                upload_bytes_to_drive(p_bytes, fname, "image/jpeg", DRIVE_CUSTOMER_FOLDER_ID)
+                                up_ok += 1
+                            except Exception as e:
+                                up_err.append(f"第 {idx} 張：{e}")
+                    if up_ok:
+                        st.success(f"✅ 已成功上傳 {up_ok} 張出車照片至 Google Drive！")
+                    if up_err:
+                        st.error("⚠️ 部分照片上傳失敗：\n" + "\n".join(up_err))
+
+            st.divider()
+            # 2. 出車外觀狀況表（紅筆畫刮傷）
+            st.markdown("##### 🚘 出車外觀狀況表（用手指/觸控筆直接畫紅線標記車傷）")
             car_type = st.radio(
                 "選擇車型底圖",
                 ["轎車", "九人座"],
@@ -536,7 +581,8 @@ def render_handover_panel(b, key_prefix="ho"):
             else:
                 st.caption(f"💡 尚未上傳 `{car_bg_path}`，上傳後即可直接在車身圖上畫刮傷。")
 
-            # 4. 出車 / 回車油量標記
+            st.divider()
+            # 3. 出車 / 回車油量標記
             st.markdown("##### ⛽ 油量標記（用紅筆劃出目前油位刻度）")
             fuel_out_bytes = None
             fuel_in_bytes = None
@@ -576,8 +622,18 @@ def render_handover_panel(b, key_prefix="ho"):
             else:
                 st.caption("💡 尚未上傳 `fuel_gauge.png`，上傳後即可在油表上畫刻度。")
 
+        # ==================== 步驟 4：客人簽名 & 生成合約書 (Word + PDF) ====================
+        with step4:
+            st.markdown(
+                f"**最終簽署摘要：**  \n"
+                f"- 承租人：**{b['customer_name'] or '-'}**（證號：`{b['customer_id_number'] or '-'}`）  \n"
+                f"- 車號：**{b['vehicle_plate']}**（出車里程：`{b.get('pickup_mileage') or '-'}` / 回車里程：`{b.get('return_mileage') or '-'}`）  \n"
+                f"- 租期：**{b['start_datetime']} ～ {b['end_datetime']}**  \n"
+                f"- 收費狀態：{'✅ 已確認收費' if st.session_state.get(f'{key_prefix}_paid_ok_{bid}') else '⏳ 尚未勾選收費'}"
+            )
+
             st.divider()
-            # 5. 承租人手寫簽名
+            # 承租人手寫簽名
             st.markdown("##### ✍️ 承租人手寫簽名")
             canvas_result = st_canvas(
                 fill_color="rgba(255, 255, 255, 0)",
@@ -606,7 +662,7 @@ def render_handover_panel(b, key_prefix="ho"):
                 sc2.image(sig_bytes, width=220, caption="已暫存的客人簽名")
 
             st.divider()
-            # 6. 生成租賃合約書 (Word + PDF)
+            # 生成租賃合約書 (Word + PDF)
             st.markdown("##### 📄 生成租賃合約書（自動嵌入保險、車況、油量、簽名並轉成 PDF）")
             if not os.path.exists("rental_contract.docx"):
                 st.info("💡 尚未在 GitHub 上傳 **`rental_contract.docx`** 合約範本檔。上傳後即可一鍵套印合約書！")
