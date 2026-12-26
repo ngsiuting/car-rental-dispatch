@@ -320,7 +320,9 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
     e_dt_obj = parse_dt_safe(b["end_datetime"]) or datetime.now()
 
     with st.container(border=True):
-        render_handover_panel(b, key_prefix=f"{key_prefix}_ho")
+        if st.button("📱 進入交車（4 步驟全螢幕流程）", key=f"go_ho_{key_prefix}_{bid}", type="primary", use_container_width=True):
+            st.session_state["active_handover_bid"] = bid
+            st.rerun()
         st.markdown("#### 🚗 車輛、來源與產品明細")
         s1, s2 = st.columns(2)
         cur_src = b.get("source", "門市訂單")
@@ -628,6 +630,21 @@ all_staff = get_staff()
 active_staff_names = [s["name"] for s in all_staff if s["active"]]
 ticket_staff_list = active_staff_names if active_staff_names else DEFAULT_TICKET_STAFF_LIST
 today = (datetime.utcnow() + timedelta(hours=8)).date()
+
+# -------------------- 全螢幕專注交車模式 --------------------
+if st.session_state.get("active_handover_bid"):
+    target_bid = st.session_state["active_handover_bid"]
+    target_booking = next((x for x in bookings if x["booking_id"] == target_bid), None)
+
+    if st.button("← 返回訂單列表", type="secondary"):
+        st.session_state.pop("active_handover_bid", None)
+        st.rerun()
+
+    if target_booking:
+        render_handover_panel(target_booking, key_prefix="focus_ho")
+    else:
+        st.warning("找不到該筆訂單，可能已被刪除。")
+    st.stop()
 
 pending_orders = [
     b for b in bookings
