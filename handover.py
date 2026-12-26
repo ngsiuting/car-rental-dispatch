@@ -31,14 +31,44 @@ except ImportError:
     HAS_CROPPER = False
 
 
-def _safe_canvas_data(canvas_obj):
-    """安全取得 st_canvas 的 image_data，避免新版元件在尚未繪製時拋出 RuntimeError"""
+def _safe_canvas_image(canvas_obj, width=520, height=180):
+    """優先用 image_data，失敗時改用 json_data（筆畫座標）手動繪製，100% 避開 RuntimeError"""
     if canvas_obj is None:
         return None
+    # 方法 1：嘗試直接讀 image_data
     try:
-        return canvas_obj.image_data
+        data = canvas_obj.image_data
+        if data is not None:
+            return Image.fromarray(data.astype("uint8"), "RGBA")
     except Exception:
-        return None
+        pass
+    # 方法 2：改讀 json_data（筆畫路徑）手動繪製
+    try:
+        jdata = canvas_obj.json_data
+        if jdata and jdata.get("objects"):
+            img = Image.new("RGBA", (width, height), (255, 255, 255, 0))
+            draw = ImageDraw.Draw(img)
+            for obj in jdata["objects"]:
+                path = obj.get("path")
+                if not path:
+                    continue
+                stroke_color = obj.get("stroke", "#000000")
+                stroke_width = max(int(obj.get("strokeWidth", 3)), 1)
+                pts = []
+                for cmd in path:
+                    if not cmd:
+                        continue
+                    c = cmd[0]
+                    if c in ("M", "L") and len(cmd) >= 3:
+                        pts.append((float(cmd[1]), float(cmd[2])))
+                    elif c == "Q" and len(cmd) >= 5:
+                        pts.append((float(cmd[3]), float(cmd[4])))
+                if len(pts) >= 2:
+                    draw.line(pts, fill=stroke_color, width=stroke_width, joint="curve")
+            return img
+    except Exception:
+        pass
+    return None
 
 
 def _load_watermark_font(font_size):
@@ -169,16 +199,15 @@ def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text):
     return final_bytes
 
 
-def _merge_canvas_with_bg(bg_path, canvas_image_data, target_width=600):
-    """將背景底圖（車身圖/油表圖）與手繪紅線圖層合成為一張 PNG bytes"""
+def _merge_canvas_with_bg(bg_path, fg_img, target_width=600):
+    """將背景底圖（車身圖/油表圖）與手繪紅線圖層 (PIL RGBA Image) 合成為一張 PNG bytes"""
     bg = Image.open(bg_path).convert("RGBA")
     ratio = target_width / float(bg.width)
     bg_resized = bg.resize((target_width, int(bg.height * ratio)), Image.Resampling.LANCZOS)
 
-    if canvas_image_data is not None:
-        fg = Image.fromarray(canvas_image_data.astype("uint8"), "RGBA")
-        fg = fg.resize(bg_resized.size, Image.Resampling.LANCZOS)
-        combined = Image.alpha_composite(bg_resized, fg).convert("RGB")
+    if fg_img is not None:
+        fg_resized = fg_img.convert("RGBA").resize(bg_resized.size, Image.Resampling.LANCZOS)
+        combined = Image.alpha_composite(bg_resized, fg_resized).convert("RGB")
     else:
         combined = bg_resized.convert("RGB")
 
@@ -502,7 +531,8 @@ def render_handover_panel(b, key_prefix="ho"):
                     drawing_mode="freedraw",
                     key=f"{key_prefix}_car_cv_{bid}_{car_type}",
                 )
-                car_cond_bytes = _merge_canvas_with_bg(car_bg_path, _safe_canvas_data(car_canvas), target_width=c_w)
+                car_fg = _safe_canvas_image(car_canvas, width=c_w, height=c_h)
+                car_cond_bytes = _merge_canvas_with_bg(car_bg_path, car_fg, target_width=c_w)
             else:
                 st.caption(f"💡 尚未上傳 `{car_bg_path}`，上傳後即可直接在車身圖上畫刮傷。")
 
@@ -527,7 +557,8 @@ def render_handover_panel(b, key_prefix="ho"):
                         drawing_mode="freedraw",
                         key=f"{key_prefix}_fo_cv_{bid}",
                     )
-                    fuel_out_bytes = _merge_canvas_with_bg("fuel_gauge.png", _safe_canvas_data(fo_canvas), target_width=f_w)
+                    fo_fg = _safe_canvas_image(fo_canvas, width=f_w, height=f_h)
+                    fuel_out_bytes = _merge_canvas_with_bg("fuel_gauge.png", fo_fg, target_width=f_w)
                 with fc2:
                     st.caption("回車油量")
                     fi_canvas = st_canvas(
@@ -540,7 +571,8 @@ def render_handover_panel(b, key_prefix="ho"):
                         drawing_mode="freedraw",
                         key=f"{key_prefix}_fi_cv_{bid}",
                     )
-                    fuel_in_bytes = _merge_canvas_with_bg("fuel_gauge.png", _safe_canvas_data(fi_canvas), target_width=f_w)
+                    fi_fg = _safe_canvas_image(fi_canvas, width=f_w, height=f_h)
+                    fuel_in_bytes = _merge_canvas_with_bg("fuel_gauge.png", fi_fg, target_width=f_w)
             else:
                 st.caption("💡 尚未上傳 `fuel_gauge.png`，上傳後即可在油表上畫刻度。")
 
@@ -560,11 +592,10 @@ def render_handover_panel(b, key_prefix="ho"):
 
             sc1, sc2 = st.columns([1.2, 2])
             if sc1.button("💾 確認並暫存簽名", type="primary", key=f"{key_prefix}_save_sig_{bid}"):
-                sig_data = _safe_canvas_data(canvas_result)
-                if sig_data is not None:
-                    img = Image.fromarray(sig_data.astype("uint8"), "RGBA")
+                sig_img = _safe_canvas_image(canvas_result, width=520, height=180)
+                if sig_img is not None:
                     buf = io.BytesIO()
-                    img.save(buf, format="PNG")
+                    sig_img.save(buf, format="PNG")
                     st.session_state[f"ho_sig_bytes_{bid}"] = buf.getvalue()
                     st.success("✅ 簽名已暫存！現在可以直接生成合約書。")
                 else:
