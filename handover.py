@@ -43,7 +43,6 @@ def _load_watermark_font(font_size):
                 return ImageFont.truetype(path, font_size), True
             except Exception:
                 continue
-    # 新版 Pillow 支援直接指定 size，避免字太小看不見
     try:
         return ImageFont.load_default(size=font_size), False
     except TypeError:
@@ -225,102 +224,114 @@ def render_handover_panel(b, key_prefix="ho"):
                                     raw_text = raw_text.strip("`").replace("json", "", 1).strip()
                                 parsed = json.loads(raw_text)
                                 st.session_state[f"ho_lic_data_{bid}"] = parsed
-                                # 直接把辨識結果寫入下方輸入框的 session_state，確保畫面立即更新
                                 st.session_state[f"{key_prefix}_lnm_{bid}"] = str(parsed.get("name", "") or b.get("customer_name", ""))
                                 st.session_state[f"{key_prefix}_lid_{bid}"] = str(parsed.get("id_number", "") or b.get("customer_id_number", ""))
                                 st.session_state[f"{key_prefix}_lbd_{bid}"] = str(parsed.get("birthday", ""))
                                 st.session_state[f"{key_prefix}_ladr_{bid}"] = str(parsed.get("address", ""))
-                                st.success("✅ AI 辨識完成！已自動填入下方欄位，請確認後按「一鍵更新與上傳」。")
+                                st.success("✅ AI 辨識完成！已自動填入下方欄位，請確認後再按更新或加入客戶資料庫。")
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"AI 辨識失敗：{e}")
 
             lic_data = st.session_state.get(f"ho_lic_data_{bid}") or {}
-            has_any_file = any([final_lf, final_lb, final_idf, final_idb])
 
-            if lic_data or has_any_file:
-                st.divider()
-                st.markdown("##### 📝 確認資料並一鍵上傳 Google Drive 內部證件夾")
-                c1, c2 = st.columns(2)
-                d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
-                d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
-                c3, c4 = st.columns(2)
-                d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
-                d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
+            # 移除 if 限制，讓「確認資料」與兩個按鈕隨時都看得到
+            st.divider()
+            st.markdown("##### 📝 確認資料（可分別更新訂單與加入客戶資料庫）")
+            c1, c2 = st.columns(2)
+            d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
+            d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
+            c3, c4 = st.columns(2)
+            d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
+            d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
 
-                if st.button("📥 一鍵更新訂單＆上傳證件至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
-                    updated_b = dict(b)
-                    updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
-                    updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
-                    updated_b["pickup_datetime"] = protect_text_for_sheet(b["pickup_datetime"])
-                    updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
-                    updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
-                    updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
-                    updated_b["phone"] = protect_phone_for_sheet(b["phone"])
-                    updated_b["customer_name"] = d_name.strip()
-                    updated_b["customer_id_number"] = d_id.strip().upper()
+            btn_col1, btn_col2 = st.columns(2)
 
-                    docs_to_upload = [
-                        ("駕照正面", final_lf),
-                        ("駕照反面", final_lb),
-                        ("身分證正面", final_idf),
-                        ("身分證反面", final_idb),
-                    ]
-                    uploaded_links = []
-                    upload_errors = []
-                    with st.spinner("正在將證件上傳至 Google Drive..."):
-                        for doc_label, final_bytes in docs_to_upload:
-                            if final_bytes is not None:
-                                try:
-                                    fname = f"{b['booking_id']}_{d_name.strip() or '客人'}_{d_id.strip().upper()}_{doc_label}.jpg"
-                                    _, file_url = upload_bytes_to_drive(
-                                        final_bytes, fname, "image/jpeg", DRIVE_INTERNAL_FOLDER_ID
-                                    )
-                                    uploaded_links.append(f"【{doc_label}:{file_url}】")
-                                except Exception as e:
-                                    upload_errors.append(f"{doc_label}：{e}")
+            # 按鈕 1：只更新訂單＆上傳證件至 Google Drive
+            if btn_col1.button("📥 一鍵更新訂單＆上傳證件至 Google Drive", type="primary", use_container_width=True, key=f"{key_prefix}_apply_lic_{bid}"):
+                updated_b = dict(b)
+                updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
+                updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
+                updated_b["pickup_datetime"] = protect_text_for_sheet(b["pickup_datetime"])
+                updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
+                updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
+                updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
+                updated_b["phone"] = protect_phone_for_sheet(b["phone"])
+                updated_b["customer_name"] = d_name.strip()
+                updated_b["customer_id_number"] = d_id.strip().upper()
 
-                    if uploaded_links:
-                        updated_b["notes"] = f"{updated_b.get('notes', '')} {' '.join(uploaded_links)}".strip()
+                docs_to_upload = [
+                    ("駕照正面", final_lf),
+                    ("駕照反面", final_lb),
+                    ("身分證正面", final_idf),
+                    ("身分證反面", final_idb),
+                ]
+                uploaded_links = []
+                upload_errors = []
+                with st.spinner("正在將證件上傳至 Google Drive..."):
+                    for doc_label, final_bytes in docs_to_upload:
+                        if final_bytes is not None:
+                            try:
+                                fname = f"{b['booking_id']}_{d_name.strip() or '客人'}_{d_id.strip().upper()}_{doc_label}.jpg"
+                                _, file_url = upload_bytes_to_drive(
+                                    final_bytes, fname, "image/jpeg", DRIVE_INTERNAL_FOLDER_ID
+                                )
+                                uploaded_links.append(f"【{doc_label}:{file_url}】")
+                            except Exception as e:
+                                upload_errors.append(f"{doc_label}：{e}")
 
-                    ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
+                if uploaded_links:
+                    updated_b["notes"] = f"{updated_b.get('notes', '')} {' '.join(uploaded_links)}".strip()
 
-                    msg_c = ""
-                    if d_id.strip():
-                        c_payload = {
-                            "id_number": d_id.strip().upper(),
-                            "name": d_name.strip(),
-                            "city": str(lic_data.get("city", "")).strip(),
-                            "district": str(lic_data.get("district", "")).strip(),
-                            "address": d_addr.strip(),
-                            "phone": protect_phone_for_sheet(b["phone"]),
-                            "phone2": "",
-                            "fax": "",
-                            "email": "",
-                            "notes": f"生日:{d_bday}" if d_bday else "",
-                        }
-                        existing = any(c["id_number"] == d_id.strip().upper() for c in get_customers())
-                        if existing:
-                            ok_c, _ = update_customer_in_sheet(d_id.strip().upper(), c_payload)
-                            msg_c = "（已更新既有客戶）" if ok_c else ""
+                ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
+
+                if upload_errors:
+                    st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
+                elif uploaded_links:
+                    st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive 並更新訂單！如欲同步至客戶表，請按右方按鈕。")
+                elif ok_b:
+                    st.success("✅ 已更新訂單資料！如欲同步至客戶表，請按右方按鈕。")
+
+                if not upload_errors and ok_b:
+                    parent_prefix = key_prefix[:-3] if key_prefix.endswith("_ho") else key_prefix
+                    for suffix in ("csel", "nm", "cid", "ph", "ct", "ds"):
+                        st.session_state.pop(f"{parent_prefix}_{suffix}_{bid}", None)
+                    st.rerun()
+
+            # 按鈕 2：手動新增 / 更新至客戶資料庫 (customers)
+            if btn_col2.button("👤 新增 / 更新至客戶資料庫", use_container_width=True, key=f"{key_prefix}_sync_cust_{bid}"):
+                clean_id = d_id.strip().upper()
+                clean_name = d_name.strip()
+                if not clean_id or not clean_name:
+                    st.warning("請先確認「姓名」與「身分證/證號」皆已填寫，再加入客戶資料庫！")
+                else:
+                    c_payload = {
+                        "id_number": clean_id,
+                        "name": clean_name,
+                        "city": str(lic_data.get("city", "")).strip(),
+                        "district": str(lic_data.get("district", "")).strip(),
+                        "address": d_addr.strip(),
+                        "phone": protect_phone_for_sheet(b["phone"]),
+                        "phone2": "",
+                        "fax": "",
+                        "email": "",
+                        "notes": f"生日:{d_bday}" if d_bday else "",
+                    }
+                    existing = any(c["id_number"] == clean_id for c in get_customers())
+                    if existing:
+                        ok_c, msg_c = update_customer_in_sheet(clean_id, c_payload)
+                        if ok_c:
+                            get_customers.clear()
+                            st.success(f"✅ 已更新既有客戶：**{clean_name}**（`{clean_id}`）！")
                         else:
-                            ok_c, _ = add_customer_to_sheet(c_payload)
-                            msg_c = "（已新增至客戶資料庫）" if ok_c else ""
-
-                    if upload_errors:
-                        st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
-                    elif uploaded_links:
-                        st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
-                    elif ok_b:
-                        st.success(f"✅ 已更新訂單資料！{msg_c}")
-
-                    if not upload_errors and ok_b:
-                        # 清除快取並重置下方「租用人資訊」欄位的暫存，讓它重整後直接帶入最新資料
-                        get_customers.clear()
-                        parent_prefix = key_prefix[:-3] if key_prefix.endswith("_ho") else key_prefix
-                        for suffix in ("csel", "nm", "cid", "ph", "ct", "ds"):
-                            st.session_state.pop(f"{parent_prefix}_{suffix}_{bid}", None)
-                        st.rerun()
+                            st.error(f"更新客戶失敗：{msg_c}")
+                    else:
+                        ok_c, msg_c = add_customer_to_sheet(c_payload)
+                        if ok_c:
+                            get_customers.clear()
+                            st.success(f"✅ 已新增至客戶資料庫：**{clean_name}**（`{clean_id}`）！")
+                        else:
+                            st.error(f"新增客戶失敗：{msg_c}")
 
         with ho_tab2:
             st.markdown(
