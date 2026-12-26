@@ -29,7 +29,7 @@ except ImportError:
 
 
 def _load_watermark_font(font_size):
-    """優先載入專案內的 font.ttf 中文字型，找不到則退回系統預設字型"""
+    """優先載入專案內的 font.ttf 中文字型，找不到則退回可縮放的預設字型"""
     font_candidates = [
         "font.ttf",
         "NotoSansTC-Regular.ttf",
@@ -43,7 +43,11 @@ def _load_watermark_font(font_size):
                 return ImageFont.truetype(path, font_size), True
             except Exception:
                 continue
-    return ImageFont.load_default(), False
+    # 新版 Pillow 支援直接指定 size，避免字太小看不見
+    try:
+        return ImageFont.load_default(size=font_size), False
+    except TypeError:
+        return ImageFont.load_default(), False
 
 
 def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
@@ -61,20 +65,20 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
     txt_layer = Image.new("RGBA", (w, h), (255, 255, 255, 0))
     draw = ImageDraw.Draw(txt_layer)
 
-    font_size = max(int(min(w, h) * 0.11), 38)
+    font_size = max(int(min(w, h) * 0.11), 40)
     font, is_cjk = _load_watermark_font(font_size)
     label = watermark_text if is_cjk else "FOR RENTAL USE ONLY"
 
     bbox = draw.textbbox((0, 0), label, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
+    tw = max(bbox[2] - bbox[0], 100)
+    th = max(bbox[3] - bbox[1], 30)
 
     diag = int((w**2 + h**2) ** 0.5)
     big_layer = Image.new("RGBA", (diag * 2, diag * 2), (255, 255, 255, 0))
     big_draw = ImageDraw.Draw(big_layer)
 
-    step_x = max(tw + int(font_size * 1.4), 240)
-    step_y = max(th + int(font_size * 2.0), 200)
+    step_x = max(tw + int(font_size * 1.3), 240)
+    step_y = max(th + int(font_size * 1.9), 180)
 
     for y in range(0, diag * 2, step_y):
         for x in range(0, diag * 2, step_x):
@@ -82,7 +86,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
                 (x, y),
                 label,
                 font=font,
-                fill=(255, 0, 0, 115),
+                fill=(255, 0, 0, 120),
             )
 
     rotated = big_layer.rotate(30, expand=False)
@@ -96,12 +100,24 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
     return out_buf.getvalue()
 
 
+def _prepare_clean_bytes(f_obj):
+    """將上傳照片轉為方向正確且大小適中的乾淨 JPG（專門給 AI 辨識用）"""
+    raw_img = Image.open(io.BytesIO(f_obj.getvalue()))
+    raw_img = ImageOps.exif_transpose(raw_img).convert("RGB")
+    w, h = raw_img.size
+    if max(w, h) > 1600:
+        scale = 1600.0 / float(max(w, h))
+        raw_img = raw_img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    raw_img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
 def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text):
     """支援手動旋轉拉正、手指拖曳裁切，並即時預覽「限租車使用」浮水印"""
     raw_img = Image.open(io.BytesIO(f_obj.getvalue()))
     raw_img = ImageOps.exif_transpose(raw_img).convert("RGB")
 
-    # 1. 手動旋轉拉正（-45° ~ +45°）
     angle = st.slider(
         f"🔄 {doc_label} 旋轉拉正（度）",
         min_value=-45,
@@ -113,7 +129,6 @@ def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text):
     if angle != 0:
         raw_img = raw_img.rotate(-angle, expand=True, fillcolor=(255, 255, 255))
 
-    # 2. 手動框選裁切
     use_manual = False
     if HAS_CROPPER:
         use_manual = st.checkbox(f"✂️ 手動框選裁切「{doc_label}」", value=False, key=f"mcrop_{key_id}")
@@ -184,8 +199,8 @@ def render_handover_panel(b, key_prefix="ho"):
                     else:
                         with st.spinner("Gemini AI 辨識證件中..."):
                             try:
-                                img_bytes = ai_target_file.getvalue()
-                                mime_type = getattr(ai_target_file, "type", None) or "image/jpeg"
+                                # 轉成方向正確的乾淨 JPG 再送給 AI 辨識
+                                clean_bytes = _prepare_clean_bytes(ai_target_file)
                                 prompt = (
                                     "你是台灣租車系統的證件辨識助手。請辨識這張台灣駕照或身分證照片，嚴格只回傳 JSON 物件（不要有 markdown ``` 標記）：\n"
                                     "{\n"
@@ -201,14 +216,23 @@ def render_handover_panel(b, key_prefix="ho"):
                                 resp = ai_client.models.generate_content(
                                     model=GEMINI_MODEL,
                                     contents=[
-                                        types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+                                        types.Part.from_bytes(data=clean_bytes, mime_type="image/jpeg"),
                                         prompt,
                                     ],
                                     config=types.GenerateContentConfig(response_mime_type="application/json"),
                                 )
-                                parsed = json.loads(resp.text)
+                                raw_text = resp.text.strip()
+                                if raw_text.startswith("```"):
+                                    raw_text = raw_text.strip("`").replace("json", "", 1).strip()
+                                parsed = json.loads(raw_text)
                                 st.session_state[f"ho_lic_data_{bid}"] = parsed
-                                st.success("✅ AI 辨識完成！請確認下方結果，並按「一鍵更新與上傳備份」。")
+                                # 直接把辨識結果寫入下方輸入框的 session_state，確保畫面立即更新
+                                st.session_state[f"{key_prefix}_lnm_{bid}"] = str(parsed.get("name", "") or b.get("customer_name", ""))
+                                st.session_state[f"{key_prefix}_lid_{bid}"] = str(parsed.get("id_number", "") or b.get("customer_id_number", ""))
+                                st.session_state[f"{key_prefix}_lbd_{bid}"] = str(parsed.get("birthday", ""))
+                                st.session_state[f"{key_prefix}_ladr_{bid}"] = str(parsed.get("address", ""))
+                                st.success("✅ AI 辨識完成！已自動填入下方欄位，請確認後按「一鍵更新與上傳」。")
+                                st.rerun()
                             except Exception as e:
                                 st.error(f"AI 辨識失敗：{e}")
 
