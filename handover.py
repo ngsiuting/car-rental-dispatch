@@ -1,9 +1,8 @@
 import io
 import os
 import json
-import numpy as np
 import streamlit as st
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from streamlit_drawable_canvas import st_canvas
 from google.genai import types
 from config import (
@@ -20,13 +19,6 @@ from api_sheets import (
     add_customer_to_sheet,
     update_customer_in_sheet,
 )
-
-# 嘗試載入 OpenCV（自動偵測四邊形備援）
-try:
-    import cv2
-    HAS_CV2 = True
-except ImportError:
-    HAS_CV2 = False
 
 # 嘗試載入手動裁切元件
 try:
@@ -54,164 +46,10 @@ def _load_watermark_font(font_size):
     return ImageFont.load_default(), False
 
 
-def _order_points(pts):
-    """將四個頂點依照 [左上, 右上, 右下, 左下] 排序"""
-    rect = np.zeros((4, 2), dtype="float32")
-    s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]
-    rect[2] = pts[np.argmax(s)]
-    diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]
-    rect[3] = pts[np.argmax(diff)]
-    return rect
-
-
-def _four_point_transform(image_np, pts):
-    """根據四個頂點進行透視變換，將歪斜證件拉成方正矩形"""
-    rect = _order_points(pts)
-    (tl, tr, br, bl) = rect
-
-    width_a = np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))
-    width_b = np.sqrt(((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))
-    max_width = max(int(width_a), int(width_b))
-
-    height_a = np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) ** 2))
-    height_b = np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) ** 2))
-    max_height = max(int(height_a), int(height_b))
-
-    dst = np.array([
-        [0, 0],
-        [max_width - 1, 0],
-        [max_width - 1, max_height - 1],
-        [0, max_height - 1],
-    ], dtype="float32")
-
-    matrix = cv2.getPerspectiveTransform(rect, dst)
-    return cv2.warpPerspective(image_np, matrix, (max_width, max_height))
-
-
-def auto_crop_opencv(img):
-    """使用 OpenCV 偵測證件主體（相容圓角/反光/手指微遮），自動裁邊並拉正"""
-    if not HAS_CV2:
-        return None
-
-    rgb_np = np.array(img.convert("RGB"))
-    orig_h, orig_w = rgb_np.shape[:2]
-
-    ratio = orig_h / 600.0
-    small_w = max(1, int(orig_w / ratio))
-    small = cv2.resize(rgb_np, (small_w, 600))
-
-    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    edged = cv2.Canny(gray, 30, 100)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    closed = cv2.morphologyEx(edged, cv2.MORPH_CLOSE, kernel)
-
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-
-    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
-    small_area = float(small_w * 600)
-
-    for c in contours:
-        area = cv2.contourArea(c)
-        if area < small_area * 0.08 or area > small_area * 0.95:
-            continue
-
-        peri = cv2.arcLength(c, True)
-        approx = cv2.approxPolyDP(c, 0.04 * peri, True)
-        if len(approx) == 4:
-            pts = approx.reshape(4, 2).astype("float32") * ratio
-            warped = _four_point_transform(rgb_np, pts)
-            return Image.fromarray(warped).convert("RGBA")
-
-        rect = cv2.minAreaRect(c)
-        box = cv2.boxPoints(rect)
-        pts = box.astype("float32") * ratio
-        warped = _four_point_transform(rgb_np, pts)
-        if warped.shape[0] > 50 and warped.shape[1] > 50:
-            return Image.fromarray(warped).convert("RGBA")
-
-    return None
-
-
-def auto_crop_pil(img, tol=35, pad_ratio=0.015):
-    """備援：比對四邊中位數背景色，裁掉多餘純色/漸層桌邊"""
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    if w < 100 or h < 100:
-        return img
-
-    small_w = 400
-    scale = small_w / float(w)
-    small = rgb.resize((small_w, max(1, int(h * scale))), Image.Resampling.BILINEAR)
-    sw, sh = small.size
-    px = small.load()
-
-    edge_r, edge_g, edge_b = [], [], []
-    step = max(1, min(sw, sh) // 40)
-    for x in range(0, sw, step):
-        for y in (0, 1, sh - 2, sh - 1):
-            r, g, b = px[x, y]
-            edge_r.append(r); edge_g.append(g); edge_b.append(b)
-    for y in range(0, sh, step):
-        for x in (0, 1, sw - 2, sw - 1):
-            r, g, b = px[x, y]
-            edge_r.append(r); edge_g.append(g); edge_b.append(b)
-
-    edge_r.sort(); edge_g.sort(); edge_b.sort()
-    mid = len(edge_r) // 2
-    bg_color = (edge_r[mid], edge_g[mid], edge_b[mid])
-
-    bg = Image.new("RGB", (sw, sh), bg_color)
-    diff = ImageChops.difference(small, bg).convert("L")
-    mask = diff.point(lambda p: 255 if p > tol else 0)
-
-    mpx = mask.load()
-    col_hits = [sum(1 for y in range(sh) if mpx[x, y] > 0) for x in range(sw)]
-    row_hits = [sum(1 for x in range(sw) if mpx[x, y] > 0) for y in range(sh)]
-
-    col_thresh = max(3, int(sh * 0.08))
-    row_thresh = max(3, int(sw * 0.08))
-
-    valid_xs = [x for x, c in enumerate(col_hits) if c >= col_thresh]
-    valid_ys = [y for y, r in enumerate(row_hits) if r >= row_thresh]
-
-    if not valid_xs or not valid_ys:
-        return img
-
-    left = int(valid_xs[0] / scale)
-    right = int((valid_xs[-1] + 1) / scale)
-    top = int(valid_ys[0] / scale)
-    bottom = int((valid_ys[-1] + 1) / scale)
-
-    cw, ch = right - left, bottom - top
-    if cw * ch < w * h * 0.20:
-        return img
-
-    pad_x = int(cw * pad_ratio)
-    pad_y = int(ch * pad_ratio)
-    return img.crop((
-        max(0, left - pad_x),
-        max(0, top - pad_y),
-        min(w, right + pad_x),
-        min(h, bottom + pad_y),
-    ))
-
-
-def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop=True):
-    """裁邊（選用）＋ 加上大字半透明紅色斜向重複浮水印（無日期）"""
+def add_rental_watermark(file_bytes, watermark_text="限租車使用"):
+    """加上大字半透明紅色斜向重複浮水印（無日期）"""
     img = Image.open(io.BytesIO(file_bytes))
     img = ImageOps.exif_transpose(img).convert("RGBA")
-
-    if auto_crop:
-        cropped_cv = auto_crop_opencv(img)
-        if cropped_cv is not None:
-            img = cropped_cv
-        else:
-            img = auto_crop_pil(img)
 
     w, h = img.size
     max_side = 1600
@@ -258,7 +96,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop
     return out_buf.getvalue()
 
 
-def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text, do_auto_crop):
+def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text):
     """支援手動旋轉拉正、手指拖曳裁切，並即時預覽「限租車使用」浮水印"""
     raw_img = Image.open(io.BytesIO(f_obj.getvalue()))
     raw_img = ImageOps.exif_transpose(raw_img).convert("RGB")
@@ -293,11 +131,11 @@ def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text, do_auto_crop):
         )
         buf = io.BytesIO()
         cropped_img.convert("RGB").save(buf, format="JPEG", quality=92)
-        final_bytes = add_rental_watermark(buf.getvalue(), wm_text, auto_crop=False)
+        final_bytes = add_rental_watermark(buf.getvalue(), wm_text)
     else:
         buf = io.BytesIO()
         raw_img.save(buf, format="JPEG", quality=92)
-        final_bytes = add_rental_watermark(buf.getvalue(), wm_text, auto_crop=do_auto_crop)
+        final_bytes = add_rental_watermark(buf.getvalue(), wm_text)
 
     st.image(final_bytes, width=260, caption=f"{doc_label}（最終上傳預覽）")
     return final_bytes
@@ -311,9 +149,7 @@ def render_handover_panel(b, key_prefix="ho"):
         with ho_tab1:
             st.caption("iPad 點擊「Browse files」後選「拍照」即可開啟後鏡頭。可自由**手動旋轉拉正、框選裁切**，上傳時自動加上「限租車使用」浮水印。")
 
-            wm_col, crop_col = st.columns([2, 1])
-            wm_text = wm_col.text_input("浮水印文字", value="限租車使用", key=f"{key_prefix}_wm_{bid}")
-            do_auto_crop = crop_col.checkbox("自動裁邊（未手動裁切時套用）", value=True, key=f"{key_prefix}_crop_{bid}")
+            wm_text = st.text_input("浮水印文字", value="限租車使用", key=f"{key_prefix}_wm_{bid}")
             wm_val = wm_text.strip() or "限租車使用"
 
             final_lf = final_lb = final_idf = final_idb = None
@@ -322,21 +158,21 @@ def render_handover_panel(b, key_prefix="ho"):
             with r1c1:
                 lic_front = st.file_uploader("1️⃣ 駕照正面 *", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lf_{bid}")
                 if lic_front:
-                    final_lf = _preview_and_crop_doc(lic_front, "駕照正面", f"{key_prefix}_lf_{bid}", wm_val, do_auto_crop)
+                    final_lf = _preview_and_crop_doc(lic_front, "駕照正面", f"{key_prefix}_lf_{bid}", wm_val)
             with r1c2:
                 lic_back = st.file_uploader("2️⃣ 駕照反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lb_{bid}")
                 if lic_back:
-                    final_lb = _preview_and_crop_doc(lic_back, "駕照反面", f"{key_prefix}_lb_{bid}", wm_val, do_auto_crop)
+                    final_lb = _preview_and_crop_doc(lic_back, "駕照反面", f"{key_prefix}_lb_{bid}", wm_val)
 
             r2c1, r2c2 = st.columns(2)
             with r2c1:
                 id_front = st.file_uploader("3️⃣ 身分證正面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idf_{bid}")
                 if id_front:
-                    final_idf = _preview_and_crop_doc(id_front, "身分證正面", f"{key_prefix}_idf_{bid}", wm_val, do_auto_crop)
+                    final_idf = _preview_and_crop_doc(id_front, "身分證正面", f"{key_prefix}_idf_{bid}", wm_val)
             with r2c2:
                 id_back = st.file_uploader("4️⃣ 身分證反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idb_{bid}")
                 if id_back:
-                    final_idb = _preview_and_crop_doc(id_back, "身分證反面", f"{key_prefix}_idb_{bid}", wm_val, do_auto_crop)
+                    final_idb = _preview_and_crop_doc(id_back, "身分證反面", f"{key_prefix}_idb_{bid}", wm_val)
 
             ai_target_file = lic_front or id_front
 
@@ -409,7 +245,7 @@ def render_handover_panel(b, key_prefix="ho"):
                     ]
                     uploaded_links = []
                     upload_errors = []
-                    with st.spinner("正在將裁切並加浮水印的證件上傳至 Google Drive..."):
+                    with st.spinner("正在將證件上傳至 Google Drive..."):
                         for doc_label, final_bytes in docs_to_upload:
                             if final_bytes is not None:
                                 try:
