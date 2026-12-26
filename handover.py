@@ -1,6 +1,8 @@
 import io
 import os
 import json
+import subprocess
+import tempfile
 from datetime import datetime
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -259,9 +261,34 @@ def generate_contract_docx(
     return out_buf.getvalue()
 
 
+def convert_docx_bytes_to_pdf(docx_bytes):
+    """使用 LibreOffice 將 Word (.docx) bytes 轉換為 PDF bytes"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, "contract.docx")
+        out_path = os.path.join(tmpdir, "contract.pdf")
+        with open(in_path, "wb") as f:
+            f.write(docx_bytes)
+        subprocess.run(
+            [
+                "libreoffice",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                tmpdir,
+                in_path,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
-    with st.expander("📱 無紙化電子交車（證件 AI 辨識 ＋ 保險/外觀/油量 ＋ 平板簽名合約書）", expanded=False):
+    with st.expander("📱 無紙化電子交車（證件 AI 辨識 ＋ 保險/外觀/油量 ＋ 平板簽名合約書 PDF）", expanded=False):
         ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍證件（正反面）AI 辨識 & 存檔", "✍️ 2. 保險、車況、簽名 & 生成合約書"])
 
         with ho_tab1:
@@ -398,7 +425,7 @@ def render_handover_panel(b, key_prefix="ho"):
                         st.session_state.pop(f"{parent_prefix}_{suffix}_{bid}", None)
                     st.rerun()
 
-        # -------------------- 分頁 2：共同承租人 + 保險 + 車況/油量畫板 + 簽名 + 合約書 --------------------
+        # -------------------- 分頁 2：共同承租人 + 保險 + 車況/油量畫板 + 簽名 + 合約書 (Word + PDF) --------------------
         with ho_tab2:
             st.markdown(
                 f"**請承租人核對以下資料：**\n"
@@ -548,13 +575,13 @@ def render_handover_panel(b, key_prefix="ho"):
                 sc2.image(sig_bytes, width=220, caption="已暫存的客人簽名")
 
             st.divider()
-            # 6. 生成租賃合約書
-            st.markdown("##### 📄 生成租賃合約書（自動嵌入保險、車況、油量、簽名）")
+            # 6. 生成租賃合約書 (Word + PDF)
+            st.markdown("##### 📄 生成租賃合約書（自動嵌入保險、車況、油量、簽名並轉成 PDF）")
             if not os.path.exists("rental_contract.docx"):
                 st.info("💡 尚未在 GitHub 上傳 **`rental_contract.docx`** 合約範本檔。上傳後即可一鍵套印合約書！")
             else:
                 cb1, cb2 = st.columns(2)
-                if cb1.button("📄 一鍵生成合約書 (Word)", type="primary", use_container_width=True, key=f"{key_prefix}_gen_doc_{bid}"):
+                if cb1.button("📄 一鍵生成合約書 (Word + PDF)", type="primary", use_container_width=True, key=f"{key_prefix}_gen_doc_{bid}"):
                     try:
                         extra_addr = st.session_state.get(f"{key_prefix}_ladr_{bid}", "")
                         docx_bytes = generate_contract_docx(
@@ -568,30 +595,35 @@ def render_handover_panel(b, key_prefix="ho"):
                             fuel_in_bytes=fuel_in_bytes,
                         )
                         st.session_state[f"ho_contract_bytes_{bid}"] = docx_bytes
-                        st.success("✅ 合約書已生成！請點擊下方按鈕下載或上傳 Google Drive 備份。")
-                    except Exception as e:
-                        st.error(f"合約書生成失敗：{e}")
 
-                contract_bytes = st.session_state.get(f"ho_contract_bytes_{bid}")
-                if contract_bytes:
-                    dl_name = f"租車合約書_{b['vehicle_plate']}_{b['customer_name'] or '客人'}_{b['booking_id']}.docx"
+                        with st.spinner("正在將合約書轉成 PDF（約需 3～5 秒）..."):
+                            pdf_bytes = convert_docx_bytes_to_pdf(docx_bytes)
+                            st.session_state[f"ho_contract_pdf_{bid}"] = pdf_bytes
+
+                        st.success("✅ 合約書 Word 與 PDF 皆已生成！")
+                    except Exception as e:
+                        st.error(f"合約書生成或轉 PDF 失敗：{e}")
+
+                pdf_bytes = st.session_state.get(f"ho_contract_pdf_{bid}")
+                if pdf_bytes:
+                    pdf_name = f"租車合約書_{b['vehicle_plate']}_{b['customer_name'] or '客人'}_{b['booking_id']}.pdf"
                     cb2.download_button(
-                        label="⬇️ 下載合約書 (.docx)",
-                        data=contract_bytes,
-                        file_name=dl_name,
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        label="⬇️ 下載合約書 (.pdf)",
+                        data=pdf_bytes,
+                        file_name=pdf_name,
+                        mime="application/pdf",
                         use_container_width=True,
-                        key=f"{key_prefix}_dl_doc_{bid}",
+                        key=f"{key_prefix}_dl_pdf_{bid}",
                     )
-                    if st.button("☁️ 將合約書備份至 Google Drive（客人交車資料夾）", use_container_width=True, key=f"{key_prefix}_up_doc_{bid}"):
-                        with st.spinner("上傳合約書至 Google Drive..."):
+                    if st.button("☁️ 將 PDF 合約書備份至 Google Drive（客人交車資料夾）", use_container_width=True, key=f"{key_prefix}_up_pdf_{bid}"):
+                        with st.spinner("上傳 PDF 至 Google Drive..."):
                             try:
                                 _, file_url = upload_bytes_to_drive(
-                                    contract_bytes,
-                                    dl_name,
-                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                    pdf_bytes,
+                                    pdf_name,
+                                    "application/pdf",
                                     DRIVE_CUSTOMER_FOLDER_ID,
                                 )
-                                st.success(f"✅ 合約書已成功備份至 Google Drive！[點此查看檔案]({file_url})")
+                                st.success(f"✅ PDF 合約書已成功備份至 Google Drive！[點此查看檔案]({file_url})")
                             except Exception as e:
-                                st.error(f"合約書上傳失敗：{e}")
+                                st.error(f"PDF 上傳失敗：{e}")
