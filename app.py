@@ -400,6 +400,41 @@ def render_booking_editor(b, active_vehicles, all_customers, all_bookings, key_p
                 dists = TAIWAN_DISTRICTS.get(e_city, ["未指定"])
                 e_dist = st.selectbox("租用鄉鎮區", dists, index=dists.index(d_dist) if d_dist in dists else 0, key=f"{key_prefix}_ds_{bid}_{sel_cust}_{e_city}")
 
+            # 手動新增 / 更新至客戶資料庫按鈕
+            if st.button("👤 新增 / 更新至客戶資料庫", use_container_width=True, key=f"{key_prefix}_sync_cust_btn_{bid}"):
+                clean_id = e_cid.strip().upper()
+                clean_name = e_name.strip()
+                if not clean_id or not clean_name:
+                    st.warning("請先填寫「租用者姓名」與「身分證字號」，再加入客戶資料庫！")
+                else:
+                    c_payload = {
+                        "id_number": clean_id,
+                        "name": clean_name,
+                        "city": "" if e_city == "未指定" else e_city,
+                        "district": "" if e_dist == "未指定" else e_dist,
+                        "address": "",
+                        "phone": protect_phone_for_sheet(e_phone),
+                        "phone2": "",
+                        "fax": "",
+                        "email": "",
+                        "notes": "",
+                    }
+                    existing = any(c["id_number"] == clean_id for c in all_customers)
+                    if existing:
+                        ok_c, msg_c = update_customer_in_sheet(clean_id, c_payload)
+                        if ok_c:
+                            get_customers.clear()
+                            st.success(f"✅ 已更新既有客戶：**{clean_name}**（`{clean_id}`）！")
+                        else:
+                            st.error(f"更新客戶失敗：{msg_c}")
+                    else:
+                        ok_c, msg_c = add_customer_to_sheet(c_payload)
+                        if ok_c:
+                            get_customers.clear()
+                            st.success(f"✅ 已新增至客戶資料庫：**{clean_name}**（`{clean_id}`）！")
+                        else:
+                            st.error(f"新增客戶失敗：{msg_c}")
+
         with u_right:
             st.markdown("**過去租用紀錄（顯示最近 5 筆）**")
             history = [h for h in all_bookings if (e_cid and h["customer_id_number"] == e_cid) or (e_name and h["customer_name"] == e_name)]
@@ -742,7 +777,7 @@ if selected_menu == "🏠 今日待辦首頁":
             return
         for b in items:
             icon = "🔵" if b["status"] == "已預約" else ("🟢" if b["status"] == "出租中" else "⚪")
-            t_str = b[time_field] if len(b[time_field]) >= 16 else b[time_field]
+            t_str = b[time_field][11:16] if len(b[time_field]) >= 16 else b[time_field]
             store_str = b[store_field] or "未指定店點"
             src_str = b.get("source", "門市訂單")
             pid_str = f" ({b['platform_order_id']})" if b.get("platform_order_id") else ""
