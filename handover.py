@@ -29,9 +29,20 @@ except ImportError:
     HAS_CROPPER = False
 
 
+def _safe_canvas_data(canvas_obj):
+    """安全取得 st_canvas 的 image_data，避免新版元件在尚未繪製時拋出 RuntimeError"""
+    if canvas_obj is None:
+        return None
+    try:
+        return canvas_obj.image_data
+    except Exception:
+        return None
+
+
 def _load_watermark_font(font_size):
-    """優先載入專案內的 font.ttf 中文字型，找不到則退回可縮放的預設字型"""
+    """優先載入專案內的中文字型，找不到則退回可縮放的預設字型"""
     font_candidates = [
+        "font.ttf.ttc",
         "font.ttf",
         "NotoSansTC-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -464,7 +475,7 @@ def render_handover_panel(b, key_prefix="ho"):
                     drawing_mode="freedraw",
                     key=f"{key_prefix}_car_cv_{bid}_{car_type}",
                 )
-                car_cond_bytes = _merge_canvas_with_bg(car_bg_path, car_canvas.image_data, target_width=c_w)
+                car_cond_bytes = _merge_canvas_with_bg(car_bg_path, _safe_canvas_data(car_canvas), target_width=c_w)
             else:
                 st.caption(f"💡 尚未上傳 `{car_bg_path}`，上傳後即可直接在車身圖上畫刮傷。")
 
@@ -489,7 +500,7 @@ def render_handover_panel(b, key_prefix="ho"):
                         drawing_mode="freedraw",
                         key=f"{key_prefix}_fo_cv_{bid}",
                     )
-                    fuel_out_bytes = _merge_canvas_with_bg("fuel_gauge.png", fo_canvas.image_data, target_width=f_w)
+                    fuel_out_bytes = _merge_canvas_with_bg("fuel_gauge.png", _safe_canvas_data(fo_canvas), target_width=f_w)
                 with fc2:
                     st.caption("回車油量")
                     fi_canvas = st_canvas(
@@ -502,7 +513,7 @@ def render_handover_panel(b, key_prefix="ho"):
                         drawing_mode="freedraw",
                         key=f"{key_prefix}_fi_cv_{bid}",
                     )
-                    fuel_in_bytes = _merge_canvas_with_bg("fuel_gauge.png", fi_canvas.image_data, target_width=f_w)
+                    fuel_in_bytes = _merge_canvas_with_bg("fuel_gauge.png", _safe_canvas_data(fi_canvas), target_width=f_w)
             else:
                 st.caption("💡 尚未上傳 `fuel_gauge.png`，上傳後即可在油表上畫刻度。")
 
@@ -522,8 +533,9 @@ def render_handover_panel(b, key_prefix="ho"):
 
             sc1, sc2 = st.columns([1.2, 2])
             if sc1.button("💾 確認並暫存簽名", type="primary", key=f"{key_prefix}_save_sig_{bid}"):
-                if canvas_result.image_data is not None:
-                    img = Image.fromarray(canvas_result.image_data.astype("uint8"), "RGBA")
+                sig_data = _safe_canvas_data(canvas_result)
+                if sig_data is not None:
+                    img = Image.fromarray(sig_data.astype("uint8"), "RGBA")
                     buf = io.BytesIO()
                     img.save(buf, format="PNG")
                     st.session_state[f"ho_sig_bytes_{bid}"] = buf.getvalue()
