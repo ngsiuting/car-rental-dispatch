@@ -11,3 +11,5 @@ google-api-python-client
 opencv-python-headless
 numpy
 streamlit-cropper
+libreoffice
+fonts-noto-cjk
