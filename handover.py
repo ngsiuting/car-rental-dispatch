@@ -21,6 +21,9 @@ from api_sheets import (
     get_gemini_client,
     upload_bytes_to_drive,
     update_booking_in_sheet,
+    get_customers,
+    add_customer_to_sheet,
+    update_customer_in_sheet,
 )
 
 # 嘗試載入手動裁切元件
@@ -309,7 +312,7 @@ def convert_docx_bytes_to_pdf(docx_bytes):
 
 
 def render_handover_panel(b, key_prefix="ho"):
-    """全螢幕獨立的 4 步驟電子交車頁面（已移除外層 expander）"""
+    """全螢幕獨立的 4 步驟電子交車頁面"""
     bid = b["booking_id"]
     st.subheader(f"📱 電子交車｜{b['vehicle_plate']}（{b['customer_name'] or '未填姓名'}）")
     st.caption(f"單號：`{bid}` ｜ 租期：{b['start_datetime']} ～ {b['end_datetime']}")
@@ -321,7 +324,7 @@ def render_handover_panel(b, key_prefix="ho"):
         "④ 簽名 & 生成合約書",
     ])
 
-    # ==================== 步驟 1：拍證件、AI 辨識、更新客人資料 ====================
+    # ==================== 步驟 1：拍證件、AI 辨識、更新承租人資料＆同步 customers ====================
     with step1:
         st.caption("iPad 點擊「Browse files」後選「拍照」即可開啟後鏡頭。可自由**手動旋轉拉正、框選裁切**，上傳時自動加上「限租車使用」浮水印。")
 
@@ -389,6 +392,9 @@ def render_handover_panel(b, key_prefix="ho"):
                             st.session_state[f"{key_prefix}_lnm_{bid}"] = str(parsed.get("name", "") or b.get("customer_name", ""))
                             st.session_state[f"{key_prefix}_lid_{bid}"] = str(parsed.get("id_number", "") or b.get("customer_id_number", ""))
                             st.session_state[f"{key_prefix}_lbd_{bid}"] = str(parsed.get("birthday", ""))
+                            st.session_state[f"{key_prefix}_lno_{bid}"] = str(parsed.get("license_number", ""))
+                            st.session_state[f"{key_prefix}_lct_{bid}"] = str(parsed.get("city", "") or b.get("rent_city", ""))
+                            st.session_state[f"{key_prefix}_lds_{bid}"] = str(parsed.get("district", "") or b.get("rent_district", ""))
                             st.session_state[f"{key_prefix}_ladr_{bid}"] = str(parsed.get("address", ""))
                             st.success("✅ AI 辨識完成！已自動填入下方欄位。")
                             st.rerun()
@@ -398,15 +404,37 @@ def render_handover_panel(b, key_prefix="ho"):
         lic_data = st.session_state.get(f"ho_lic_data_{bid}") or {}
 
         st.divider()
-        st.markdown("##### 📝 確認客人資料並更新訂單＆上傳證件")
-        c1, c2 = st.columns(2)
-        d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
-        d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
-        c3, c4 = st.columns(2)
-        d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
-        d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
+        st.markdown("##### 📝 確認承租人資料並更新訂單＆客戶資料庫")
 
-        if st.button("📥 一鍵更新訂單＆上傳證件至 Google Drive", type="primary", use_container_width=True, key=f"{key_prefix}_apply_lic_{bid}"):
+        def_name = str(lic_data.get("name", "") or b.get("customer_name", ""))
+        def_id = str(lic_data.get("id_number", "") or b.get("customer_id_number", ""))
+        def_bday = str(lic_data.get("birthday", "") or "")
+        def_addr = str(lic_data.get("address", "") or "")
+        def_phone = str(b.get("phone", "") or "")
+        def_city = str(lic_data.get("city", "") or b.get("rent_city", "") or "")
+        def_dist = str(lic_data.get("district", "") or b.get("rent_district", "") or "")
+        def_lic_no = str(lic_data.get("license_number", "") or "")
+
+        c1, c2, c3 = st.columns(3)
+        d_name = c1.text_input("承租人姓名 *", value=def_name, key=f"{key_prefix}_lnm_{bid}")
+        d_id = c2.text_input("身分證/證號 *", value=def_id, key=f"{key_prefix}_lid_{bid}")
+        d_phone = c3.text_input("聯絡電話", value=def_phone, key=f"{key_prefix}_lph_{bid}")
+
+        c4, c5, c6 = st.columns(3)
+        d_bday = c4.text_input("出生日期 (YYYY-MM-DD)", value=def_bday, key=f"{key_prefix}_lbd_{bid}")
+        d_lic_no = c5.text_input("駕照號碼/管轄編號", value=def_lic_no, key=f"{key_prefix}_lno_{bid}")
+        d_city = c6.text_input("縣市", value=def_city, key=f"{key_prefix}_lct_{bid}")
+
+        c7, c8 = st.columns([1, 2.5])
+        d_dist = c7.text_input("鄉鎮市區", value=def_dist, key=f"{key_prefix}_lds_{bid}")
+        d_addr = c8.text_input("戶籍/聯絡地址（同步 customers & 合約書）", value=def_addr, key=f"{key_prefix}_ladr_{bid}")
+
+        sync_cust = st.checkbox("同時新增／更新至「客戶資料庫 (customers)」", value=True, key=f"{key_prefix}_sync_cust_{bid}")
+
+        if st.button("📥 一鍵更新承租人資料＆上傳證件至 Google Drive", type="primary", use_container_width=True, key=f"{key_prefix}_apply_lic_{bid}"):
+            clean_name = d_name.strip()
+            clean_id = d_id.strip().upper()
+
             updated_b = dict(b)
             updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
             updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
@@ -414,9 +442,11 @@ def render_handover_panel(b, key_prefix="ho"):
             updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
             updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
             updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
-            updated_b["phone"] = protect_phone_for_sheet(b["phone"])
-            updated_b["customer_name"] = d_name.strip()
-            updated_b["customer_id_number"] = d_id.strip().upper()
+            updated_b["phone"] = protect_phone_for_sheet(d_phone)
+            updated_b["customer_name"] = clean_name
+            updated_b["customer_id_number"] = clean_id
+            updated_b["rent_city"] = d_city.strip()
+            updated_b["rent_district"] = d_dist.strip()
 
             docs_to_upload = [
                 ("駕照正面", final_lf),
@@ -430,7 +460,7 @@ def render_handover_panel(b, key_prefix="ho"):
                 for doc_label, final_bytes in docs_to_upload:
                     if final_bytes is not None:
                         try:
-                            fname = f"{b['booking_id']}_{d_name.strip() or '客人'}_{d_id.strip().upper()}_{doc_label}.jpg"
+                            fname = f"{b['booking_id']}_{clean_name or '客人'}_{clean_id}_{doc_label}.jpg"
                             _, file_url = upload_bytes_to_drive(
                                 final_bytes, fname, "image/jpeg", DRIVE_INTERNAL_FOLDER_ID
                             )
@@ -443,12 +473,70 @@ def render_handover_panel(b, key_prefix="ho"):
 
             ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
 
+            # 同步新增或更新客戶資料庫（保留既有聯絡資訊，並確實寫入縣市、鄉鎮區、詳細地址）
+            cust_msg = ""
+            if sync_cust and clean_id and clean_name:
+                try:
+                    all_custs = get_customers()
+                    old_c = next((c for c in all_custs if c["id_number"] == clean_id), None)
+
+                    city_val = d_city.strip()
+                    dist_val = d_dist.strip()
+                    addr_val = d_addr.strip()
+
+                    # 若詳細地址開頭已包含縣市/鄉鎮區，自動剝除重複前綴
+                    if city_val and addr_val.startswith(city_val):
+                        addr_val = addr_val[len(city_val):].strip()
+                    if dist_val and addr_val.startswith(dist_val):
+                        addr_val = addr_val[len(dist_val):].strip()
+
+                    new_note = f"生日:{d_bday.strip()} 駕照:{d_lic_no.strip()}".strip()
+                    if old_c:
+                        merged_notes = old_c.get("notes", "")
+                        if d_bday.strip() and f"生日:{d_bday.strip()}" not in merged_notes:
+                            merged_notes = f"{merged_notes} 生日:{d_bday.strip()}".strip()
+                        if d_lic_no.strip() and f"駕照:{d_lic_no.strip()}" not in merged_notes:
+                            merged_notes = f"{merged_notes} 駕照:{d_lic_no.strip()}".strip()
+
+                        c_payload = {
+                            "id_number": clean_id,
+                            "name": clean_name,
+                            "city": city_val or old_c.get("city", ""),
+                            "district": dist_val or old_c.get("district", ""),
+                            "address": addr_val or old_c.get("address", ""),
+                            "phone": protect_phone_for_sheet(d_phone or old_c.get("phone", "")),
+                            "phone2": protect_phone_for_sheet(old_c.get("phone2", "")),
+                            "fax": old_c.get("fax", ""),
+                            "email": old_c.get("email", ""),
+                            "notes": merged_notes,
+                        }
+                        update_customer_in_sheet(clean_id, c_payload)
+                        cust_msg = "（已同步更新客戶資料庫與地址）"
+                    else:
+                        c_payload = {
+                            "id_number": clean_id,
+                            "name": clean_name,
+                            "city": city_val,
+                            "district": dist_val,
+                            "address": addr_val,
+                            "phone": protect_phone_for_sheet(d_phone),
+                            "phone2": "",
+                            "fax": "",
+                            "email": "",
+                            "notes": new_note,
+                        }
+                        add_customer_to_sheet(c_payload)
+                        cust_msg = "（已同步新增至客戶資料庫與地址）"
+                    get_customers.clear()
+                except Exception as e:
+                    st.warning(f"訂單已更新，但同步客戶資料庫失敗：{e}")
+
             if upload_errors:
                 st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
             elif uploaded_links:
-                st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive 並更新訂單！請前往「② 保險 & 核對收費」。")
+                st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件並更新承租人資料{cust_msg}！請前往「② 保險 & 核對收費」。")
             elif ok_b:
-                st.success("✅ 已更新訂單資料！請前往「② 保險 & 核對收費」。")
+                st.success(f"✅ 已更新承租人資料{cust_msg}！請前往「② 保險 & 核對收費」。")
 
             if not upload_errors and ok_b:
                 parent_prefix = key_prefix[:-3] if key_prefix.endswith("_ho") else key_prefix
