@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import numpy as np
 import streamlit as st
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from streamlit_drawable_canvas import st_canvas
@@ -19,6 +20,13 @@ from api_sheets import (
     add_customer_to_sheet,
     update_customer_in_sheet,
 )
+
+# 嘗試載入 OpenCV（支援四角偵測與透視拉正）
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
 
 
 def _load_watermark_font(font_size):
@@ -39,73 +47,175 @@ def _load_watermark_font(font_size):
     return ImageFont.load_default(), False
 
 
-def auto_crop_borders(img, tol=28, pad_ratio=0.02):
-    """自動裁剪照片四邊多餘的單色背景/邊框，並保留些許安全邊距"""
+def _order_points(pts):
+    """將四個頂點依照 [左上, 右上, 右下, 左下] 排序"""
+    rect = np.zeros((4, 2), dtype="float32")
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]   # 左上
+    rect[2] = pts[np.argmax(s)]   # 右下
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]  # 右上
+    rect[3] = pts[np.argmax(diff)]  # 左下
+    return rect
+
+
+def _four_point_transform(image_np, pts):
+    """根據四個頂點進行透視變換，將歪斜證件拉成方正矩形"""
+    rect = _order_points(pts)
+    (tl, tr, br, bl) = rect
+
+    width_a = np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))
+    width_b = np.sqrt(((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))
+    max_width = max(int(width_a), int(width_b))
+
+    height_a = np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) ** 2))
+    height_b = np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) ** 2))
+    max_height = max(int(height_a), int(height_b))
+
+    dst = np.array([
+        [0, 0],
+        [max_width - 1, 0],
+        [max_width - 1, max_height - 1],
+        [0, max_height - 1],
+    ], dtype="float32")
+
+    matrix = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(image_np, matrix, (max_width, max_height))
+
+
+def auto_crop_opencv(img):
+    """第一順位：使用 OpenCV 偵測證件四個邊角並自動透視拉正"""
+    if not HAS_CV2:
+        return None
+
+    rgb_np = np.array(img.convert("RGB"))
+    orig_h, orig_w = rgb_np.shape[:2]
+
+    # 縮小計算加快速度並降低雜訊
+    ratio = orig_h / 600.0
+    small_w = max(1, int(orig_w / ratio))
+    small = cv2.resize(rgb_np, (small_w, 600))
+
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    edged = cv2.Canny(gray, 50, 150)
+
+    # 膨脹邊緣，把證件略微斷開的線條連起來
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edged, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:8]
+
+    small_area = float(small_w * 600)
+    for c in contours:
+        area = cv2.contourArea(c)
+        # 過濾掉太小的雜訊框，或幾乎等於整張圖的外框
+        if area < small_area * 0.18 or area > small_area * 0.96:
+            continue
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+        if len(approx) == 4:
+            pts = approx.reshape(4, 2).astype("float32") * ratio
+            warped = _four_point_transform(rgb_np, pts)
+            return Image.fromarray(warped).convert("RGBA")
+    return None
+
+
+def auto_crop_pil(img, tol=35, pad_ratio=0.015):
+    """第二順位（備援）：比對四邊中位數背景色，裁掉多餘純色/漸層桌邊"""
     rgb = img.convert("RGB")
     w, h = rgb.size
     if w < 100 or h < 100:
         return img
 
-    # 取左上角像素作為背景基準色
-    bg_color = rgb.getpixel((0, 0))
-    bg = Image.new("RGB", rgb.size, bg_color)
-    diff = ImageChops.difference(rgb, bg).convert("L")
-    # 超過容忍值才視為證件本體，避免光影雜訊干擾
+    small_w = 400
+    scale = small_w / float(w)
+    small = rgb.resize((small_w, max(1, int(h * scale))), Image.Resampling.BILINEAR)
+    sw, sh = small.size
+    px = small.load()
+
+    edge_r, edge_g, edge_b = [], [], []
+    step = max(1, min(sw, sh) // 40)
+    for x in range(0, sw, step):
+        for y in (0, 1, sh - 2, sh - 1):
+            r, g, b = px[x, y]
+            edge_r.append(r); edge_g.append(g); edge_b.append(b)
+    for y in range(0, sh, step):
+        for x in (0, 1, sw - 2, sw - 1):
+            r, g, b = px[x, y]
+            edge_r.append(r); edge_g.append(g); edge_b.append(b)
+
+    edge_r.sort(); edge_g.sort(); edge_b.sort()
+    mid = len(edge_r) // 2
+    bg_color = (edge_r[mid], edge_g[mid], edge_b[mid])
+
+    bg = Image.new("RGB", (sw, sh), bg_color)
+    diff = ImageChops.difference(small, bg).convert("L")
     mask = diff.point(lambda p: 255 if p > tol else 0)
-    bbox = mask.getbbox()
 
-    if not bbox:
+    mpx = mask.load()
+    col_hits = [sum(1 for y in range(sh) if mpx[x, y] > 0) for x in range(sw)]
+    row_hits = [sum(1 for x in range(sw) if mpx[x, y] > 0) for y in range(sh)]
+
+    col_thresh = max(3, int(sh * 0.08))
+    row_thresh = max(3, int(sw * 0.08))
+
+    valid_xs = [x for x, c in enumerate(col_hits) if c >= col_thresh]
+    valid_ys = [y for y, r in enumerate(row_hits) if r >= row_thresh]
+
+    if not valid_xs or not valid_ys:
         return img
 
-    # 防呆：如果裁完面積小於原圖 25%，代表背景太雜亂不適合自動裁，保留原圖避免誤切
-    cw = bbox[2] - bbox[0]
-    ch = bbox[3] - bbox[1]
-    if cw * ch < w * h * 0.25:
+    left = int(valid_xs[0] / scale)
+    right = int((valid_xs[-1] + 1) / scale)
+    top = int(valid_ys[0] / scale)
+    bottom = int((valid_ys[-1] + 1) / scale)
+
+    cw, ch = right - left, bottom - top
+    if cw * ch < w * h * 0.20:
         return img
 
-    # 往外補一點安全邊距，避免貼到證件邊緣
     pad_x = int(cw * pad_ratio)
     pad_y = int(ch * pad_ratio)
-    left = max(0, bbox[0] - pad_x)
-    top = max(0, bbox[1] - pad_y)
-    right = min(w, bbox[2] + pad_x)
-    bottom = min(h, bbox[3] + pad_y)
-    return img.crop((left, top, right, bottom))
+    return img.crop((
+        max(0, left - pad_x),
+        max(0, top - pad_y),
+        min(w, right + pad_x),
+        min(h, bottom + pad_y),
+    ))
 
 
 def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop=True):
-    """自動裁剪四邊 ＋ 為證件照片加上大字半透明斜向重複浮水印（無日期），並轉為 JPG 位元組"""
+    """OpenCV 四角透視拉正（備援 PIL 四邊裁切）＋ 加上大字半透明斜向重複浮水印（無日期）"""
     img = Image.open(io.BytesIO(file_bytes))
-    # 自動修正手機/iPad 拍照的方向 EXIF
     img = ImageOps.exif_transpose(img).convert("RGBA")
 
-    # 1. 自動裁剪四邊多餘背景
     if auto_crop:
-        img = auto_crop_borders(img)
+        cropped_cv = auto_crop_opencv(img)
+        if cropped_cv is not None:
+            img = cropped_cv
+        else:
+            img = auto_crop_pil(img)
 
     w, h = img.size
-    # 適度縮圖避免原圖過大上傳逾時（最長邊 1600px，證件字跡依然非常清晰）
     max_side = 1600
     if max(w, h) > max_side:
         scale = max_side / float(max(w, h))
         img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
         w, h = img.size
 
-    # 2. 建立透明浮水印圖層
     txt_layer = Image.new("RGBA", (w, h), (255, 255, 255, 0))
     draw = ImageDraw.Draw(txt_layer)
 
-    # 字體加大（由 0.065 調整為 0.11）
     font_size = max(int(min(w, h) * 0.11), 38)
     font, is_cjk = _load_watermark_font(font_size)
     label = watermark_text if is_cjk else "FOR RENTAL USE ONLY"
 
-    # 計算單個文字寬高
     bbox = draw.textbbox((0, 0), label, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
 
-    # 在比原圖大的畫布上平鋪斜向浮水印
     diag = int((w**2 + h**2) ** 0.5)
     big_layer = Image.new("RGBA", (diag * 2, diag * 2), (255, 255, 255, 0))
     big_draw = ImageDraw.Draw(big_layer)
@@ -119,7 +229,7 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop
                 (x, y),
                 label,
                 font=font,
-                fill=(255, 0, 0, 115),  # 加深一點的半透明紅色，更醒目
+                fill=(255, 0, 0, 115),
             )
 
     rotated = big_layer.rotate(30, expand=False)
@@ -135,32 +245,40 @@ def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop
 
 def render_handover_panel(b, key_prefix="ho"):
     bid = b["booking_id"]
-    with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 自動裁邊浮水印 ＋ 平板簽名）", expanded=False):
+    with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 自動拉正裁邊浮水印 ＋ 平板簽名）", expanded=False):
         ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍證件（正反面）AI 辨識 & 存檔", "✍️ 2. 客人核對與平板簽名"])
 
-        # -------------------- 分頁 1：4張證件正反面 & Google Drive 內部備份 --------------------
         with ho_tab1:
-            st.caption("iPad 點擊「Browse files」後選「拍照」即可直接開啟後鏡頭。上傳 Google Drive 時會**自動裁剪四邊並加上「限租車使用」大字浮水印**。")
+            engine_badge = "OpenCV 四角透視拉正 ＋ PIL 裁邊雙引擎" if HAS_CV2 else "PIL 強化版四邊裁邊（尚未載入 OpenCV）"
+            st.caption(f"iPad 點擊「Browse files」後選「拍照」即可開啟後鏡頭｜目前裁邊引擎：**{engine_badge}**")
+
+            wm_col, crop_col = st.columns([2, 1])
+            wm_text = wm_col.text_input("浮水印文字", value="限租車使用", key=f"{key_prefix}_wm_{bid}")
+            do_auto_crop = crop_col.checkbox("自動拉正裁剪四邊", value=True, key=f"{key_prefix}_crop_{bid}")
 
             r1c1, r1c2 = st.columns(2)
             with r1c1:
                 lic_front = st.file_uploader("1️⃣ 駕照正面 *", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lf_{bid}")
                 if lic_front:
-                    st.image(lic_front, width=220, caption="駕照正面（上傳時自動裁邊＋浮水印）")
+                    preview_lf = add_rental_watermark(lic_front.getvalue(), wm_text.strip() or "限租車使用", auto_crop=do_auto_crop)
+                    st.image(preview_lf, width=260, caption="駕照正面（上傳預覽）")
             with r1c2:
                 lic_back = st.file_uploader("2️⃣ 駕照反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lb_{bid}")
                 if lic_back:
-                    st.image(lic_back, width=220, caption="駕照反面（上傳時自動裁邊＋浮水印）")
+                    preview_lb = add_rental_watermark(lic_back.getvalue(), wm_text.strip() or "限租車使用", auto_crop=do_auto_crop)
+                    st.image(preview_lb, width=260, caption="駕照反面（上傳預覽）")
 
             r2c1, r2c2 = st.columns(2)
             with r2c1:
                 id_front = st.file_uploader("3️⃣ 身分證正面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idf_{bid}")
                 if id_front:
-                    st.image(id_front, width=220, caption="身分證正面（上傳時自動裁邊＋浮水印）")
+                    preview_idf = add_rental_watermark(id_front.getvalue(), wm_text.strip() or "限租車使用", auto_crop=do_auto_crop)
+                    st.image(preview_idf, width=260, caption="身分證正面（上傳預覽）")
             with r2c2:
                 id_back = st.file_uploader("4️⃣ 身分證反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idb_{bid}")
                 if id_back:
-                    st.image(id_back, width=220, caption="身分證反面（上傳時自動裁邊＋浮水印）")
+                    preview_idb = add_rental_watermark(id_back.getvalue(), wm_text.strip() or "限租車使用", auto_crop=do_auto_crop)
+                    st.image(preview_idb, width=260, caption="身分證反面（上傳預覽）")
 
             ai_target_file = lic_front or id_front
 
@@ -172,7 +290,6 @@ def render_handover_panel(b, key_prefix="ho"):
                     else:
                         with st.spinner("Gemini AI 辨識證件中..."):
                             try:
-                                # AI 辨識使用原圖（未加浮水印），辨識率最高
                                 img_bytes = ai_target_file.getvalue()
                                 mime_type = getattr(ai_target_file, "type", None) or "image/jpeg"
                                 prompt = (
@@ -207,17 +324,6 @@ def render_handover_panel(b, key_prefix="ho"):
             if lic_data or has_any_file:
                 st.divider()
                 st.markdown("##### 📝 確認資料並一鍵上傳 Google Drive 內部證件夾")
-                wm_col, crop_col = st.columns([2, 1])
-                wm_text = wm_col.text_input(
-                    "浮水印文字",
-                    value="限租車使用",
-                    key=f"{key_prefix}_wm_{bid}",
-                )
-                do_auto_crop = crop_col.checkbox(
-                    "自動裁剪四邊",
-                    value=True,
-                    key=f"{key_prefix}_crop_{bid}",
-                )
                 c1, c2 = st.columns(2)
                 d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
                 d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
@@ -225,7 +331,7 @@ def render_handover_panel(b, key_prefix="ho"):
                 d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
                 d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
 
-                if st.button("📥 一鍵更新訂單＆裁邊加浮水印上傳至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
+                if st.button("📥 一鍵更新訂單＆上傳證件至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
                     updated_b = dict(b)
                     updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
                     updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
@@ -245,11 +351,10 @@ def render_handover_panel(b, key_prefix="ho"):
                     ]
                     uploaded_links = []
                     upload_errors = []
-                    with st.spinner("正在自動裁剪四邊、加上浮水印並上傳至 Google Drive..."):
+                    with st.spinner("正在上傳裁邊並加浮水印的證件至 Google Drive..."):
                         for doc_label, f_obj in docs_to_upload:
                             if f_obj is not None:
                                 try:
-                                    # 自動裁邊 ＋ 加上「限租車使用」大字浮水印（無日期）
                                     watermarked_bytes = add_rental_watermark(
                                         f_obj.getvalue(),
                                         watermark_text=wm_text.strip() or "限租車使用",
@@ -293,14 +398,13 @@ def render_handover_panel(b, key_prefix="ho"):
                     if upload_errors:
                         st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
                     elif uploaded_links:
-                        st.success(f"✅ 已成功裁邊並加上「{wm_text.strip() or '限租車使用'}」浮水印，上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
+                        st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
                     elif ok_b:
                         st.success(f"✅ 已更新訂單資料！{msg_c}")
 
                     if not upload_errors and ok_b:
                         st.rerun()
 
-        # -------------------- 分頁 2：平板手寫簽名板 --------------------
         with ho_tab2:
             st.markdown(
                 f"**請承租人核對以下資料無誤後，於下方框格內簽名：**\n"
