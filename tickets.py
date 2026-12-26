@@ -1,353 +1,494 @@
+import io
 import os
-from datetime import datetime, timedelta
-import pandas as pd
-import gspread
+import json
+import numpy as np
 import streamlit as st
-from docxtpl import DocxTemplate
-from google.oauth2.service_account import Credentials
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from streamlit_drawable_canvas import st_canvas
+from google.genai import types
 from config import (
-    TICKET_SHEET_NAME,
-    BRANCH_LIST,
-    RED_TICKET_OPTS,
-    TICKET_STATUS_OPTS,
-    TRANSFER_OPTS,
-    PAYMENT_METHODS,
-    match_company_tax_id,
-    format_customer_option,
+    GEMINI_MODEL,
+    DRIVE_INTERNAL_FOLDER_ID,
+    protect_text_for_sheet,
+    protect_phone_for_sheet,
+)
+from api_sheets import (
+    get_gemini_client,
+    upload_bytes_to_drive,
+    update_booking_in_sheet,
+    get_customers,
+    add_customer_to_sheet,
+    update_customer_in_sheet,
 )
 
-@st.cache_resource
-def get_ticket_sheet():
-    scopes = [
-        "[https://www.googleapis.com/auth/spreadsheets](https://www.googleapis.com/auth/spreadsheets)",
-        "[https://www.googleapis.com/auth/drive](https://www.googleapis.com/auth/drive)",
+# 嘗試載入 OpenCV（自動偵測四邊形備援）
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+# 嘗試載入手動裁切元件
+try:
+    from streamlit_cropper import st_cropper
+    HAS_CROPPER = True
+except ImportError:
+    HAS_CROPPER = False
+
+
+def _load_watermark_font(font_size):
+    """優先載入專案內的 font.ttf 中文字型，找不到則退回系統預設字型"""
+    font_candidates = [
+        "font.ttf",
+        "NotoSansTC-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]
-    if "gcp_service_account" in st.secrets:
-        creds = Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"], scopes=scopes
-        )
+    for path in font_candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, font_size), True
+            except Exception:
+                continue
+    return ImageFont.load_default(), False
+
+
+def _order_points(pts):
+    """將四個頂點依照 [左上, 右上, 右下, 左下] 排序"""
+    rect = np.zeros((4, 2), dtype="float32")
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
+    return rect
+
+
+def _four_point_transform(image_np, pts):
+    """根據四個頂點進行透視變換，將歪斜證件拉成方正矩形"""
+    rect = _order_points(pts)
+    (tl, tr, br, bl) = rect
+
+    width_a = np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))
+    width_b = np.sqrt(((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))
+    max_width = max(int(width_a), int(width_b))
+
+    height_a = np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) ** 2))
+    height_b = np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) ** 2))
+    max_height = max(int(height_a), int(height_b))
+
+    dst = np.array([
+        [0, 0],
+        [max_width - 1, 0],
+        [max_width - 1, max_height - 1],
+        [0, max_height - 1],
+    ], dtype="float32")
+
+    matrix = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(image_np, matrix, (max_width, max_height))
+
+
+def auto_crop_opencv(img):
+    """使用 OpenCV 偵測證件主體（相容圓角/反光/手指微遮），自動裁邊並拉正"""
+    if not HAS_CV2:
+        return None
+
+    rgb_np = np.array(img.convert("RGB"))
+    orig_h, orig_w = rgb_np.shape[:2]
+
+    ratio = orig_h / 600.0
+    small_w = max(1, int(orig_w / ratio))
+    small = cv2.resize(rgb_np, (small_w, 600))
+
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    edged = cv2.Canny(gray, 30, 100)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    closed = cv2.morphologyEx(edged, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+    small_area = float(small_w * 600)
+
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area < small_area * 0.08 or area > small_area * 0.95:
+            continue
+
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.04 * peri, True)
+        if len(approx) == 4:
+            pts = approx.reshape(4, 2).astype("float32") * ratio
+            warped = _four_point_transform(rgb_np, pts)
+            return Image.fromarray(warped).convert("RGBA")
+
+        rect = cv2.minAreaRect(c)
+        box = cv2.boxPoints(rect)
+        pts = box.astype("float32") * ratio
+        warped = _four_point_transform(rgb_np, pts)
+        if warped.shape[0] > 50 and warped.shape[1] > 50:
+            return Image.fromarray(warped).convert("RGBA")
+
+    return None
+
+
+def auto_crop_pil(img, tol=35, pad_ratio=0.015):
+    """備援：比對四邊中位數背景色，裁掉多餘純色/漸層桌邊"""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 100 or h < 100:
+        return img
+
+    small_w = 400
+    scale = small_w / float(w)
+    small = rgb.resize((small_w, max(1, int(h * scale))), Image.Resampling.BILINEAR)
+    sw, sh = small.size
+    px = small.load()
+
+    edge_r, edge_g, edge_b = [], [], []
+    step = max(1, min(sw, sh) // 40)
+    for x in range(0, sw, step):
+        for y in (0, 1, sh - 2, sh - 1):
+            r, g, b = px[x, y]
+            edge_r.append(r); edge_g.append(g); edge_b.append(b)
+    for y in range(0, sh, step):
+        for x in (0, 1, sw - 2, sw - 1):
+            r, g, b = px[x, y]
+            edge_r.append(r); edge_g.append(g); edge_b.append(b)
+
+    edge_r.sort(); edge_g.sort(); edge_b.sort()
+    mid = len(edge_r) // 2
+    bg_color = (edge_r[mid], edge_g[mid], edge_b[mid])
+
+    bg = Image.new("RGB", (sw, sh), bg_color)
+    diff = ImageChops.difference(small, bg).convert("L")
+    mask = diff.point(lambda p: 255 if p > tol else 0)
+
+    mpx = mask.load()
+    col_hits = [sum(1 for y in range(sh) if mpx[x, y] > 0) for x in range(sw)]
+    row_hits = [sum(1 for x in range(sw) if mpx[x, y] > 0) for y in range(sh)]
+
+    col_thresh = max(3, int(sh * 0.08))
+    row_thresh = max(3, int(sw * 0.08))
+
+    valid_xs = [x for x, c in enumerate(col_hits) if c >= col_thresh]
+    valid_ys = [y for y, r in enumerate(row_hits) if r >= row_thresh]
+
+    if not valid_xs or not valid_ys:
+        return img
+
+    left = int(valid_xs[0] / scale)
+    right = int((valid_xs[-1] + 1) / scale)
+    top = int(valid_ys[0] / scale)
+    bottom = int((valid_ys[-1] + 1) / scale)
+
+    cw, ch = right - left, bottom - top
+    if cw * ch < w * h * 0.20:
+        return img
+
+    pad_x = int(cw * pad_ratio)
+    pad_y = int(ch * pad_ratio)
+    return img.crop((
+        max(0, left - pad_x),
+        max(0, top - pad_y),
+        min(w, right + pad_x),
+        min(h, bottom + pad_y),
+    ))
+
+
+def add_rental_watermark(file_bytes, watermark_text="限租車使用", auto_crop=True):
+    """裁邊（選用）＋ 加上大字半透明紅色斜向重複浮水印（無日期）"""
+    img = Image.open(io.BytesIO(file_bytes))
+    img = ImageOps.exif_transpose(img).convert("RGBA")
+
+    if auto_crop:
+        cropped_cv = auto_crop_opencv(img)
+        if cropped_cv is not None:
+            img = cropped_cv
+        else:
+            img = auto_crop_pil(img)
+
+    w, h = img.size
+    max_side = 1600
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+        w, h = img.size
+
+    txt_layer = Image.new("RGBA", (w, h), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(txt_layer)
+
+    font_size = max(int(min(w, h) * 0.11), 38)
+    font, is_cjk = _load_watermark_font(font_size)
+    label = watermark_text if is_cjk else "FOR RENTAL USE ONLY"
+
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+
+    diag = int((w**2 + h**2) ** 0.5)
+    big_layer = Image.new("RGBA", (diag * 2, diag * 2), (255, 255, 255, 0))
+    big_draw = ImageDraw.Draw(big_layer)
+
+    step_x = max(tw + int(font_size * 1.4), 240)
+    step_y = max(th + int(font_size * 2.0), 200)
+
+    for y in range(0, diag * 2, step_y):
+        for x in range(0, diag * 2, step_x):
+            big_draw.text(
+                (x, y),
+                label,
+                font=font,
+                fill=(255, 0, 0, 115),
+            )
+
+    rotated = big_layer.rotate(30, expand=False)
+    left = (rotated.width - w) // 2
+    top = (rotated.height - h) // 2
+    cropped = rotated.crop((left, top, left + w, top + h))
+
+    combined = Image.alpha_composite(img, cropped).convert("RGB")
+    out_buf = io.BytesIO()
+    combined.save(out_buf, format="JPEG", quality=88)
+    return out_buf.getvalue()
+
+
+def _preview_and_crop_doc(f_obj, doc_label, key_id, wm_text, do_auto_crop):
+    """支援手動旋轉拉正、手指拖曳裁切，並即時預覽「限租車使用」浮水印"""
+    raw_img = Image.open(io.BytesIO(f_obj.getvalue()))
+    raw_img = ImageOps.exif_transpose(raw_img).convert("RGB")
+
+    # 1. 手動旋轉拉正（-45° ~ +45°）
+    angle = st.slider(
+        f"🔄 {doc_label} 旋轉拉正（度）",
+        min_value=-45,
+        max_value=45,
+        value=0,
+        step=1,
+        key=f"rot_{key_id}",
+    )
+    if angle != 0:
+        raw_img = raw_img.rotate(-angle, expand=True, fillcolor=(255, 255, 255))
+
+    # 2. 手動框選裁切
+    use_manual = False
+    if HAS_CROPPER:
+        use_manual = st.checkbox(f"✂️ 手動框選裁切「{doc_label}」", value=False, key=f"mcrop_{key_id}")
     else:
-        creds = Credentials.from_service_account_file("credentials.json", scopes=scopes)
-    client = gspread.authorize(creds)
-    return client.open(TICKET_SHEET_NAME).sheet1
+        st.caption("（提示：在 requirements.txt 加入 `streamlit-cropper` 即可啟用手指拖曳裁切）")
 
-def load_ticket_data():
-    sheet = get_ticket_sheet()
-    all_values = sheet.get_all_values()
-    if len(all_values) < 2:
-        return pd.DataFrame()
-    raw_headers = [str(h).strip() for h in all_values[0]]
-    headers = []
-    seen = {}
-    for i, h in enumerate(raw_headers):
-        name = h if h else f"未命名_{i+1}"
-        if name in seen:
-            seen[name] += 1
-            name = f"{name}_{seen[name]}"
-        else:
-            seen[name] = 1
-        headers.append(name)
-    rows = [r + [""] * (len(headers) - len(r)) for r in all_values[1:]]
-    df = pd.DataFrame(rows, columns=headers)
-    if not df.empty:
-        df["row_idx"] = df.index + 2
-        for col in [
-            "左營取單時間", "寄出備註", "寄出時間", "到案日", "車主名稱", "車主統編",
-            "罰單金額", "通知客人支付時間", "客人支付時間", "客人支付方式",
-            "客人支付金額", "我方繳費時間", "請款時間",
-        ]:
-            if col not in df.columns:
-                df[col] = ""
-    return df
-
-def render_ticket_card(row, sheet, section_prefix, all_customers, staff_opts):
-    r = int(row["row_idx"])
-    pickup_time = row["左營取單時間"] if row["左營取單時間"] else "尚未記錄"
-    raw_due = str(row["到案日"]).strip()
-    due_date_val = None
-    days_left = None
-    due_badge = "未設定"
-    if raw_due:
-        try:
-            due_date_val = datetime.strptime(raw_due, "%Y-%m-%d").date()
-            days_left = (due_date_val - (datetime.utcnow() + timedelta(hours=8)).date()).days
-            if days_left < 0:
-                due_badge = f"🔴 {raw_due}（已逾期 {-days_left} 天！）"
-            elif days_left <= 14:
-                due_badge = f"🔴 {raw_due}（剩 {days_left} 天！急件）"
-            else:
-                due_badge = f"{raw_due}（剩 {days_left} 天）"
-        except ValueError:
-            due_badge = raw_due
-
-    title = (
-        f"【{row['目前進度']}】 {row['來源分店']} ｜ "
-        f"專員：{row['負責專員']} ｜ 車號：{row['車號']} ｜ "
-        f"單號：{row['單號']} ｜ 到案日：{due_badge}（左營取單：{pickup_time}）"
-    )
-
-    with st.expander(title, expanded=True):
-        if days_left is not None and days_left <= 14:
-            if days_left < 0:
-                st.error(f"⚠️ **紅單已逾期 {-days_left} 天！**（到案日：{raw_due}），請立即優先處理！")
-            else:
-                st.error(f"⚠️ **紅單即將到期（剩餘 {days_left} 天）！**（到案日：{raw_due}），請於兩週內優先處理！")
-
-        col_s, col_a, col_b, col_c = st.columns(4)
-        card_staff_opts = list(staff_opts)
-        raw_staff = str(row["負責專員"]).strip()
-        if raw_staff and raw_staff not in card_staff_opts:
-            card_staff_opts.append(raw_staff)
-        curr_staff = raw_staff if raw_staff in card_staff_opts else card_staff_opts[0]
-        new_staff = col_s.selectbox("負責專員（可改派）", card_staff_opts, index=card_staff_opts.index(curr_staff), key=f"{section_prefix}_staff_{r}")
-
-        curr_red = row["是否收到紅單"] if row["是否收到紅單"] in RED_TICKET_OPTS else "目前在燕巢"
-        new_red = col_a.selectbox("是否收到紅單", RED_TICKET_OPTS, index=RED_TICKET_OPTS.index(curr_red), key=f"{section_prefix}_red_{r}")
-        curr_status = row["目前進度"] if row["目前進度"] in TICKET_STATUS_OPTS else "處理中"
-        new_status = col_b.selectbox("目前進度", TICKET_STATUS_OPTS, index=TICKET_STATUS_OPTS.index(curr_status), key=f"{section_prefix}_status_{r}")
-        curr_transfer = row["是否需轉責"] if row["是否需轉責"] in TRANSFER_OPTS else ""
-        new_transfer = col_c.selectbox("是否需要轉責", TRANSFER_OPTS, index=TRANSFER_OPTS.index(curr_transfer), key=f"{section_prefix}_trans_{r}")
-
-        d_col1, d_col2 = st.columns([1.5, 2.5])
-        selected_due_date = d_col1.date_input("📅 紅單到案日（到期日）", value=due_date_val, format="YYYY-MM-DD", key=f"{section_prefix}_due_{r}")
-        new_due_str = selected_due_date.strftime("%Y-%m-%d") if selected_due_date else ""
-        if days_left is not None and days_left <= 14:
-            d_col2.markdown(f"<br><span style='color:#d93025; font-weight:bold;'>🔴 注意：距離到期僅剩 {days_left} 天（2 週內急件）</span>", unsafe_allow_html=True)
-
-        st.markdown("##### 💬 通知客人訊息（點右上角即可一鍵複製）")
-        msg_col1, msg_col2 = st.columns([1.2, 2.8])
-        default_amount = str(row.get("罰單金額", "")).strip() or "1200"
-        msg_amount = msg_col1.text_input("罰單金額（AI 自動帶入，可微調）", value=default_amount, key=f"{section_prefix}_msg_amt_{r}")
-        if selected_due_date:
-            pay_deadline = selected_due_date - timedelta(days=14)
-            roc_deadline = f"{pay_deadline.year - 1911}/{pay_deadline.strftime('%m/%d')}"
-        else:
-            roc_deadline = "YYY/MM/DD"
-
-        plate_str = str(row.get("車號", "")).strip()
-        vio_time_str = str(row.get("違規時間", "")).strip()
-        owner_name_for_msg = str(row.get("車主名稱", "")).strip()
-        tax_id_for_msg = str(row.get("車主統編", "")).strip() or match_company_tax_id(owner_name_for_msg)
-
-        customer_msg = (
-            f"您好，您有於向本公司承租車輛{plate_str}，有收到您在{vio_time_str}的違規罰單，照片提供給您看。\n\n"
-            f"請於{roc_deadline}前至四大超商完成補單並繳費，若期限內未繳納，此罰單將移轉到您的名下，提醒您記點達6點會被吊銷駕照唷!\n\n"
-            f'於四大超商多功能事務機輸入"車號"及"統編"即可完成補單唷!\n'
-            f"車號：{plate_str}\n"
-            f"統編：{tax_id_for_msg}\n"
-            f"罰單金額：NT${msg_amount}"
+    if use_manual and HAS_CROPPER:
+        st.caption("拖曳紅色框的四個角落，框住證件本身即可：")
+        cropped_img = st_cropper(
+            raw_img,
+            realtime_update=True,
+            box_color="#ef4444",
+            aspect_ratio=None,
+            key=f"cropper_{key_id}",
         )
-        msg_col2.code(customer_msg, language="text")
+        buf = io.BytesIO()
+        cropped_img.convert("RGB").save(buf, format="JPEG", quality=92)
+        final_bytes = add_rental_watermark(buf.getvalue(), wm_text, auto_crop=False)
+    else:
+        buf = io.BytesIO()
+        raw_img.save(buf, format="JPEG", quality=92)
+        final_bytes = add_rental_watermark(buf.getvalue(), wm_text, auto_crop=do_auto_crop)
 
-        mail_note = str(row["寄出備註"])
-        if new_status in ["已寄出板橋", "板橋已收到紅單"] or mail_note or row["寄出時間"]:
-            st.markdown("##### 📦 寄出備註（左營寄出板橋紅單 / 寄件單號紀錄）")
-            m1, m2 = st.columns([3, 1.2])
-            mail_note = m1.text_input("寄出備註", value=mail_note, placeholder="例如：12/19 郵局掛號寄板橋，單號 1234567890", key=f"{section_prefix}_mail_note_{r}")
-            m2.text_input("寄出時間", value=str(row["寄出時間"]) if row["寄出時間"] else "尚未記錄", disabled=True, key=f"{section_prefix}_mail_time_show_{r}")
+    st.image(final_bytes, width=260, caption=f"{doc_label}（最終上傳預覽）")
+    return final_bytes
 
-        notify_pay_time = str(row.get("通知客人支付時間", "")).strip()
-        cust_pay_time = str(row.get("客人支付時間", "")).strip()
-        cust_pay_method = str(row.get("客人支付方式", "")).strip()
-        cust_pay_amount = str(row.get("客人支付金額", "")).strip()
-        our_pay_time = str(row.get("我方繳費時間", "")).strip()
-        claim_time = str(row.get("請款時間", "")).strip()
 
-        if new_status == "協助客人付款" or any([notify_pay_time, cust_pay_time, cust_pay_method, cust_pay_amount, our_pay_time, claim_time]):
-            st.markdown("##### 💳 協助客人付款紀錄與統計")
-            def _parse_date(val):
-                s = str(val or "").strip()
-                if not s: return None
-                try: return datetime.strptime(s[:10], "%Y-%m-%d").date()
-                except ValueError: return None
+def render_handover_panel(b, key_prefix="ho"):
+    bid = b["booking_id"]
+    with st.expander("📱 無紙化電子交車（證件正反面 AI 辨識 ＋ 手動裁切浮水印 ＋ 平板簽名）", expanded=False):
+        ho_tab1, ho_tab2 = st.tabs(["🪪 1. 拍證件（正反面）AI 辨識 & 存檔", "✍️ 2. 客人核對與平板簽名"])
 
-            p1, p2, p3 = st.columns(3)
-            nd = p1.date_input("1. 通知客人支付日期", value=_parse_date(notify_pay_time), format="YYYY-MM-DD", key=f"{section_prefix}_npay_{r}")
-            notify_pay_time = nd.strftime("%Y-%m-%d") if nd else ""
-            cd = p2.date_input("2. 客人支付日期", value=_parse_date(cust_pay_time), format="YYYY-MM-DD", key=f"{section_prefix}_cpay_{r}")
-            cust_pay_time = cd.strftime("%Y-%m-%d") if cd else ""
-            cust_pay_method = p3.selectbox("3. 客人支付方式", PAYMENT_METHODS, index=PAYMENT_METHODS.index(cust_pay_method) if cust_pay_method in PAYMENT_METHODS else 0, key=f"{section_prefix}_pmeth_{r}")
+        with ho_tab1:
+            st.caption("iPad 點擊「Browse files」後選「拍照」即可開啟後鏡頭。可自由**手動旋轉拉正、框選裁切**，上傳時自動加上「限租車使用」浮水印。")
 
-            p4, p5, p6 = st.columns(3)
-            cust_pay_amount = p4.text_input("4. 客人支付金額", value=cust_pay_amount or msg_amount, key=f"{section_prefix}_pamt_{r}")
-            od = p5.date_input("5. 我們什麼時候繳費（日期）", value=_parse_date(our_pay_time), format="YYYY-MM-DD", key=f"{section_prefix}_opay_{r}")
-            our_pay_time = od.strftime("%Y-%m-%d") if od else ""
-            cld = p6.date_input("6. 請款日期", value=_parse_date(claim_time), format="YYYY-MM-DD", key=f"{section_prefix}_claimt_{r}")
-            claim_time = cld.strftime("%Y-%m-%d") if cld else ""
+            wm_col, crop_col = st.columns([2, 1])
+            wm_text = wm_col.text_input("浮水印文字", value="限租車使用", key=f"{key_prefix}_wm_{bid}")
+            do_auto_crop = crop_col.checkbox("自動裁邊（未手動裁切時套用）", value=True, key=f"{key_prefix}_crop_{bid}")
+            wm_val = wm_text.strip() or "限租車使用"
 
-        driver_name = str(row["駕駛人姓名"])
-        driver_id = ""
-        driver_phone = ""
-        owner_name = str(row.get("車主名稱", "")).strip()
-        owner_id = str(row.get("車主統編", "")).strip() or match_company_tax_id(owner_name)
+            final_lf = final_lb = final_idf = final_idb = None
 
-        if new_transfer == "是（需轉責給客人）":
-            st.markdown("##### 📝 填寫歸責駕駛人（客人）資料（已連動客戶管理）")
-            cust_opts = ["— 手動輸入 / 維持目前 —"]
-            cust_map = {}
-            for c in all_customers:
-                lbl = format_customer_option(c)
-                cust_opts.append(lbl)
-                cust_map[lbl] = c
-            picked_lbl = st.selectbox("🔍 快速選取既有客戶（自動帶入姓名/證號/電話）", cust_opts, key=f"{section_prefix}_csel_{r}")
-            if picked_lbl != "— 手動輸入 / 維持目前 —":
-                pc = cust_map[picked_lbl]
-                def_dname, def_did, def_dphone = pc["name"], pc["id_number"], pc["phone"]
-            else:
-                def_dname, def_did, def_dphone = driver_name, "", ""
+            r1c1, r1c2 = st.columns(2)
+            with r1c1:
+                lic_front = st.file_uploader("1️⃣ 駕照正面 *", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lf_{bid}")
+                if lic_front:
+                    final_lf = _preview_and_crop_doc(lic_front, "駕照正面", f"{key_prefix}_lf_{bid}", wm_val, do_auto_crop)
+            with r1c2:
+                lic_back = st.file_uploader("2️⃣ 駕照反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_lb_{bid}")
+                if lic_back:
+                    final_lb = _preview_and_crop_doc(lic_back, "駕照反面", f"{key_prefix}_lb_{bid}", wm_val, do_auto_crop)
 
-            d1, d2, d3 = st.columns(3)
-            driver_name = d1.text_input("駕駛人姓名", value=def_dname, key=f"{section_prefix}_dname_{r}_{picked_lbl}")
-            driver_id = d2.text_input("駕駛人身分(居留)證字號/護照", value=def_did, key=f"{section_prefix}_did_{r}_{picked_lbl}")
-            driver_phone = d3.text_input("駕駛人電話", value=def_dphone, key=f"{section_prefix}_dphone_{r}_{picked_lbl}")
+            r2c1, r2c2 = st.columns(2)
+            with r2c1:
+                id_front = st.file_uploader("3️⃣ 身分證正面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idf_{bid}")
+                if id_front:
+                    final_idf = _preview_and_crop_doc(id_front, "身分證正面", f"{key_prefix}_idf_{bid}", wm_val, do_auto_crop)
+            with r2c2:
+                id_back = st.file_uploader("4️⃣ 身分證反面", type=["jpg", "jpeg", "png", "webp"], key=f"{key_prefix}_idb_{bid}")
+                if id_back:
+                    final_idb = _preview_and_crop_doc(id_back, "身分證反面", f"{key_prefix}_idb_{bid}", wm_val, do_auto_crop)
 
-            o1, o2 = st.columns(2)
-            owner_name = o1.text_input("原被通知人姓名/公司名稱", value=owner_name, key=f"{section_prefix}_oname_{r}")
-            auto_tax = owner_id if owner_id else match_company_tax_id(owner_name)
-            owner_id = o2.text_input("原被通知人統編/證號", value=auto_tax, key=f"{section_prefix}_oid_{r}")
+            ai_target_file = lic_front or id_front
 
-        btn1, btn2 = st.columns([1, 2])
-        if btn1.button("💾 儲存進度與資料", key=f"{section_prefix}_save_{r}"):
-            if new_status == "已寄出板橋":
-                sheet.update_cell(r, 3, "板橋門市")
-                if not row["寄出時間"]:
-                    sheet.update_cell(r, 16, datetime.now().strftime("%Y-%m-%d %H:%M"))
-            sheet.update_cell(r, 8, new_staff)
-            sheet.update_cell(r, 9, new_red)
-            sheet.update_cell(r, 10, new_status)
-            sheet.update_cell(r, 11, new_transfer)
-            sheet.update_cell(r, 12, driver_name)
-            sheet.update_cell(r, 13, f"{driver_id} / {driver_phone}")
-            sheet.update_cell(r, 15, mail_note)
-            sheet.update_cell(r, 17, new_due_str)
-            sheet.update_cell(r, 18, owner_name)
-            sheet.update_cell(r, 19, owner_id)
-            sheet.update_cell(r, 20, msg_amount)
-            sheet.update_cell(r, 21, notify_pay_time)
-            sheet.update_cell(r, 22, cust_pay_time)
-            sheet.update_cell(r, 23, cust_pay_method)
-            sheet.update_cell(r, 24, cust_pay_amount)
-            sheet.update_cell(r, 25, our_pay_time)
-            sheet.update_cell(r, 26, claim_time)
-            st.success("✅ 已更新至 Google 試算表！")
-            st.rerun()
-
-        if new_transfer == "是（需轉責給客人）":
-            if btn2.button("📄 生成歸責實際駕駛人申請書 (Word)", key=f"{section_prefix}_pdf_{r}", type="primary"):
-                if not os.path.exists("template.docx"):
-                    st.error("找不到 template.docx 範本檔！")
-                else:
-                    now = datetime.now()
-                    apply_date = f"{now.year - 1911} 年 {now.month} 月 {now.day} 日"
-                    doc = DocxTemplate("template.docx")
-                    doc.render({
-                        "apply_date": apply_date, "plate_no": str(row["車號"]), "ticket_no": str(row["單號"]),
-                        "owner_name": owner_name, "owner_id": owner_id, "owner_phone": "07-345-7900",
-                        "driver_name": driver_name, "driver_id": driver_id, "driver_phone": driver_phone,
-                    })
-                    tmp_docx = f"temp_{row['案件編號']}.docx"
-                    doc.save(tmp_docx)
-                    dl_name = f"歸責申請書_{row['車號']}_{driver_name}.docx"
-                    with open(tmp_docx, "rb") as f:
-                        st.download_button(
-                            label=f"⬇️ 點擊下載 {dl_name}", data=f.read(), file_name=dl_name,
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            key=f"{section_prefix}_dl_{r}",
-                        )
-                    os.remove(tmp_docx)
-
-def render_tickets_page(staff_name, all_customers, ticket_staff_list):
-    tc1, tc2 = st.columns([4, 1])
-    with tc1:
-        st.caption(f"即時連動 `{TICKET_SHEET_NAME}`（專員連動員工管理；轉責連動客戶資料庫）")
-    with tc2:
-        if st.button("🔄 重新整理紅單", use_container_width=True, key="refresh_tickets"):
-            st.rerun()
-
-    try:
-        t_df = load_ticket_data()
-        t_sheet = get_ticket_sheet()
-    except Exception as e:
-        st.error(f"連線紅單試算表 `{TICKET_SHEET_NAME}` 失敗，請確認 Secrets (`gcp_service_account`) 或 `credentials.json` 是否設定正確：{e}")
-        return
-
-    if t_df.empty:
-        st.info("目前紅單試算表尚無罰單資料。")
-        return
-
-    t1, t2, t3, t4, t5 = st.tabs(
-        ["🟡 待領單 / 分派", "🔵 左營處理中", "🟣 板橋處理中", "🟢 已處理案件", "📊 全公司總表查詢"]
-    )
-    with t1:
-        pending_df = t_df[t_df["負責專員"] == ""]
-        st.write(f"目前共有 **{len(pending_df)}** 張待領單紅單")
-        for _, row in pending_df.iterrows():
-            r = int(row["row_idx"])
-            with st.container(border=True):
-                c1, c2, c3, c4 = st.columns([2, 2, 2.5, 2.5])
-                c1.markdown(f"**{row['來源分店']}**\n\n單號：`{row['單號']}`")
-                c2.markdown(f"**車號：`{row['車號']}`**\n\n{row['違規時間']}")
-                c3.markdown(f"地點：{row['違規地點']}\n\n到案日：`{row['到案日'] if row['到案日'] else '未辨識'}`")
-                with c4:
-                    def_idx = ticket_staff_list.index(staff_name) if staff_name in ticket_staff_list else 0
-                    sel_staff = st.selectbox("左營取單人員", ticket_staff_list, index=def_idx, key=f"claim_staff_{r}")
-                    sel_branch = st.selectbox("分派負責門市", BRANCH_LIST, key=f"claim_branch_{r}")
-                    if st.button("🙋‍♂️ 取單並分派", key=f"claim_btn_{r}", type="primary"):
-                        pickup_now = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        init_status = "待左營寄出" if sel_branch == "板橋門市" else "處理中"
-                        t_sheet.update_cell(r, 3, sel_branch)
-                        t_sheet.update_cell(r, 8, sel_staff)
-                        t_sheet.update_cell(r, 10, init_status)
-                        t_sheet.update_cell(r, 14, pickup_now)
-                        st.success(f"✅ 已由 {sel_staff} 取單並分派給 {sel_branch}！")
-                        st.rerun()
-
-    with t2:
-        zuoying_df = t_df[
-            (t_df["負責專員"] != "")
-            & (t_df["目前進度"] != "已處理")
-            & (~t_df["目前進度"].isin(["已寄出板橋", "板橋已收到紅單"]))
-            & ((t_df["來源分店"] == "左營門市") | (t_df["目前進度"] == "待左營寄出"))
-        ]
-        if not zuoying_df.empty:
-            with st.expander("📦 批次寄出板橋（一鍵更新多張紅單）", expanded=False):
-                options_map = {
-                    f"{row['車號']} ｜ {row['單號']} ｜ {row['目前進度']} (列{int(row['row_idx'])})": int(row["row_idx"])
-                    for _, row in zuoying_df.iterrows()
-                }
-                selected_labels = st.multiselect("勾選要一起寄出板橋的紅單", options=list(options_map.keys()), key="batch_mail_select")
-                batch_note = st.text_input("統一填寫寄出備註", placeholder="例如：12/19 郵局掛號寄板橋，單號 1234567890", key="batch_mail_note")
-                if st.button("🚀 一鍵批次寄出板橋", type="primary", key="batch_mail_btn"):
-                    if not selected_labels:
-                        st.warning("請先勾選至少一張紅單！")
+            if ai_target_file:
+                if st.button("🤖 AI 自動辨識證件文字資料", type="primary", key=f"{key_prefix}_ai_lic_btn_{bid}"):
+                    ai_client = get_gemini_client()
+                    if not ai_client:
+                        st.error("尚未設定 `GEMINI_API_KEY`，無法使用 AI 辨識。")
                     else:
-                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        for label in selected_labels:
-                            rr = options_map[label]
-                            t_sheet.update_cell(rr, 3, "板橋門市")
-                            t_sheet.update_cell(rr, 10, "已寄出板橋")
-                            if batch_note: t_sheet.update_cell(rr, 15, batch_note)
-                            t_sheet.update_cell(rr, 16, now_str)
-                        st.success(f"✅ 已成功批次寄出 {len(selected_labels)} 張紅單至板橋！")
+                        with st.spinner("Gemini AI 辨識證件中..."):
+                            try:
+                                img_bytes = ai_target_file.getvalue()
+                                mime_type = getattr(ai_target_file, "type", None) or "image/jpeg"
+                                prompt = (
+                                    "你是台灣租車系統的證件辨識助手。請辨識這張台灣駕照或身分證照片，嚴格只回傳 JSON 物件（不要有 markdown ``` 標記）：\n"
+                                    "{\n"
+                                    '  "name": "姓名（無則空字串）",\n'
+                                    '  "id_number": "身分證字號或居留證/護照號碼（大寫，無則空字串）",\n'
+                                    '  "birthday": "YYYY-MM-DD（民國年請換算為西元年，無則空字串）",\n'
+                                    '  "license_number": "駕照號碼/管轄編號（無則空字串）",\n'
+                                    '  "address": "完整地址（無則空字串）",\n'
+                                    '  "city": "縣市（例如臺北市、高雄市，無則空字串）",\n'
+                                    '  "district": "鄉鎮市區（無則空字串）"\n'
+                                    "}"
+                                )
+                                resp = ai_client.models.generate_content(
+                                    model=GEMINI_MODEL,
+                                    contents=[
+                                        types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+                                        prompt,
+                                    ],
+                                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                                )
+                                parsed = json.loads(resp.text)
+                                st.session_state[f"ho_lic_data_{bid}"] = parsed
+                                st.success("✅ AI 辨識完成！請確認下方結果，並按「一鍵更新與上傳備份」。")
+                            except Exception as e:
+                                st.error(f"AI 辨識失敗：{e}")
+
+            lic_data = st.session_state.get(f"ho_lic_data_{bid}") or {}
+            has_any_file = any([final_lf, final_lb, final_idf, final_idb])
+
+            if lic_data or has_any_file:
+                st.divider()
+                st.markdown("##### 📝 確認資料並一鍵上傳 Google Drive 內部證件夾")
+                c1, c2 = st.columns(2)
+                d_name = c1.text_input("姓名", value=str(lic_data.get("name", b.get("customer_name", ""))), key=f"{key_prefix}_lnm_{bid}")
+                d_id = c2.text_input("身分證/證號", value=str(lic_data.get("id_number", b.get("customer_id_number", ""))), key=f"{key_prefix}_lid_{bid}")
+                c3, c4 = st.columns(2)
+                d_bday = c3.text_input("出生日期", value=str(lic_data.get("birthday", "")), key=f"{key_prefix}_lbd_{bid}")
+                d_addr = c4.text_input("戶籍/聯絡地址", value=str(lic_data.get("address", "")), key=f"{key_prefix}_ladr_{bid}")
+
+                if st.button("📥 一鍵更新訂單＆上傳證件至 Google Drive", type="primary", key=f"{key_prefix}_apply_lic_{bid}"):
+                    updated_b = dict(b)
+                    updated_b["start_datetime"] = protect_text_for_sheet(b["start_datetime"])
+                    updated_b["end_datetime"] = protect_text_for_sheet(b["end_datetime"])
+                    updated_b["pickup_datetime"] = protect_text_for_sheet(b["pickup_datetime"])
+                    updated_b["return_datetime"] = protect_text_for_sheet(b["return_datetime"])
+                    updated_b["picked_up"] = "TRUE" if b["picked_up"] else "FALSE"
+                    updated_b["returned"] = "TRUE" if b["returned"] else "FALSE"
+                    updated_b["phone"] = protect_phone_for_sheet(b["phone"])
+                    updated_b["customer_name"] = d_name.strip()
+                    updated_b["customer_id_number"] = d_id.strip().upper()
+
+                    docs_to_upload = [
+                        ("駕照正面", final_lf),
+                        ("駕照反面", final_lb),
+                        ("身分證正面", final_idf),
+                        ("身分證反面", final_idb),
+                    ]
+                    uploaded_links = []
+                    upload_errors = []
+                    with st.spinner("正在將裁切並加浮水印的證件上傳至 Google Drive..."):
+                        for doc_label, final_bytes in docs_to_upload:
+                            if final_bytes is not None:
+                                try:
+                                    fname = f"{b['booking_id']}_{d_name.strip() or '客人'}_{d_id.strip().upper()}_{doc_label}.jpg"
+                                    _, file_url = upload_bytes_to_drive(
+                                        final_bytes, fname, "image/jpeg", DRIVE_INTERNAL_FOLDER_ID
+                                    )
+                                    uploaded_links.append(f"【{doc_label}:{file_url}】")
+                                except Exception as e:
+                                    upload_errors.append(f"{doc_label}：{e}")
+
+                    if uploaded_links:
+                        updated_b["notes"] = f"{updated_b.get('notes', '')} {' '.join(uploaded_links)}".strip()
+
+                    ok_b, msg_b = update_booking_in_sheet(bid, updated_b)
+
+                    msg_c = ""
+                    if d_id.strip():
+                        c_payload = {
+                            "id_number": d_id.strip().upper(),
+                            "name": d_name.strip(),
+                            "city": str(lic_data.get("city", "")).strip(),
+                            "district": str(lic_data.get("district", "")).strip(),
+                            "address": d_addr.strip(),
+                            "phone": protect_phone_for_sheet(b["phone"]),
+                            "phone2": "",
+                            "fax": "",
+                            "email": "",
+                            "notes": f"生日:{d_bday}" if d_bday else "",
+                        }
+                        existing = any(c["id_number"] == d_id.strip().upper() for c in get_customers())
+                        if existing:
+                            ok_c, _ = update_customer_in_sheet(d_id.strip().upper(), c_payload)
+                            msg_c = "（已更新既有客戶）" if ok_c else ""
+                        else:
+                            ok_c, _ = add_customer_to_sheet(c_payload)
+                            msg_c = "（已新增至客戶資料庫）" if ok_c else ""
+
+                    if upload_errors:
+                        st.error("⚠️ 部分證件上傳 Google Drive 失敗：\n" + "\n".join(upload_errors))
+                    elif uploaded_links:
+                        st.success(f"✅ 已成功上傳 {len(uploaded_links)} 張證件至 Google Drive！{msg_c}")
+                    elif ok_b:
+                        st.success(f"✅ 已更新訂單資料！{msg_c}")
+
+                    if not upload_errors and ok_b:
                         st.rerun()
-        st.write(f"目前共有 **{len(zuoying_df)}** 張左營處理中")
-        for _, row in zuoying_df.iterrows():
-            render_ticket_card(row, t_sheet, "zy", all_customers, ticket_staff_list)
 
-    with t3:
-        banqiao_df = t_df[
-            (t_df["負責專員"] != "")
-            & (t_df["目前進度"] != "已處理")
-            & ((t_df["目前進度"].isin(["已寄出板橋", "板橋已收到紅單"])) | ((t_df["來源分店"] == "板橋門市") & (t_df["目前進度"] != "待左營寄出")))
-        ]
-        st.write(f"目前共有 **{len(banqiao_df)}** 張板橋處理中案件")
-        for _, row in banqiao_df.iterrows():
-            render_ticket_card(row, t_sheet, "bq", all_customers, ticket_staff_list)
+        with ho_tab2:
+            st.markdown(
+                f"**請承租人核對以下資料無誤後，於下方框格內簽名：**\n"
+                f"- 承租人：**{b['customer_name'] or '-'}**（證號：`{b['customer_id_number'] or '-'}`）\n"
+                f"- 車號：**{b['vehicle_plate']}**\n"
+                f"- 租期：**{b['start_datetime']} ～ {b['end_datetime']}**\n"
+                f"- 租金總額：**NT$ {b['total_rent'] or '0'}**（餘款：**NT$ {b['balance'] or '0'}**）"
+            )
 
-    with t4:
-        done_df = t_df[t_df["目前進度"] == "已處理"]
-        if done_df.empty: st.info("目前尚無已處理案件。")
-        else: st.dataframe(done_df.drop(columns=["row_idx"]), use_container_width=True)
+            canvas_result = st_canvas(
+                fill_color="rgba(255, 255, 255, 0)",
+                stroke_width=3,
+                stroke_color="#000000",
+                background_color="#ffffff",
+                height=180,
+                width=520,
+                drawing_mode="freedraw",
+                key=f"{key_prefix}_sig_{bid}",
+            )
 
-    with t5:
-        st.dataframe(t_df.drop(columns=["row_idx"]), use_container_width=True)
+            sc1, sc2 = st.columns([1.2, 2])
+            if sc1.button("💾 確認並暫存簽名", type="primary", key=f"{key_prefix}_save_sig_{bid}"):
+                if canvas_result.image_data is not None:
+                    img = Image.fromarray(canvas_result.image_data.astype("uint8"), "RGBA")
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    st.session_state[f"ho_sig_bytes_{bid}"] = buf.getvalue()
+                    st.success("✅ 簽名已暫存！下一步可一鍵嵌入合約書。")
+                else:
+                    st.warning("請先在上方簽名框內簽名。")
+
+            sig_bytes = st.session_state.get(f"ho_sig_bytes_{bid}")
+            if sig_bytes:
+                sc2.image(sig_bytes, width=220, caption="已暫存的客人簽名")
